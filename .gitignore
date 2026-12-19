@@ -7,4 +7,5 @@ Cargo.lock.bak
 .DS_Store
 /crates/bevy_tvol/assets/*.tvol
 !/crates/bevy_tvol/assets/.gitkeep
+!/crates/bevy_tvol/assets/animated_smoke_4d.tvol
 /assets/*.tvol

@@ -252,7 +252,9 @@ fn tvol_reconstruct_voxel4(
     tt: f32,
     channel: u32,
 ) -> f32 {
-    if header.r3 == 0u {
+    // `nt` is the 4D discriminator: TT 4D volumes keep the temporal rank in
+    // `r2` and leave `r3` at zero, so `r3 == 0` would wrongly take the 3D path.
+    if header.nt <= 1u {
         return tvol_reconstruct_voxel(header, x, y, z, channel);
     }
     if header.method == 1u {

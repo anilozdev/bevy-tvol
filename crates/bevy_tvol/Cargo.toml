@@ -17,7 +17,17 @@ half = { workspace = true }
 
 [dev-dependencies]
 naga = { workspace = true }
+wgpu = "30"
+futures-lite = "2"
 
 [[example]]
 name = "volumetric_sdf"
 path = "examples/volumetric_sdf.rs"
+
+[[example]]
+name = "bench_gpu"
+path = "examples/bench_gpu.rs"
+
+[[example]]
+name = "animated_smoke_4d"
+path = "examples/animated_smoke_4d.rs"

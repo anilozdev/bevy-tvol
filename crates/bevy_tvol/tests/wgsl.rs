@@ -54,3 +54,9 @@ fn volumetric_sdf_example_shader_validates() {
     let source = include_str!("../assets/shaders/volumetric_sdf.wgsl");
     validate_wgsl(source, "volumetric_sdf.wgsl");
 }
+
+#[test]
+fn animated_smoke_4d_example_shader_validates() {
+    let source = include_str!("../assets/shaders/animated_smoke_4d.wgsl");
+    validate_wgsl(source, "animated_smoke_4d.wgsl");
+}

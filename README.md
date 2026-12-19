@@ -9,7 +9,7 @@ Tucker (HOSVD) and Tensor-Train (TT-SVD) compression for 3D and 4D (animated) vo
 The workspace has three crates:
 
 - `tvol-core` — compression (exact and randomized SVD), reconstruction, continuous 3D/4D sampling, `.tvol` serialization, and the benchmark binary. No Bevy dependency.
-- `bevy_tvol` — `TvolAsset`, `.tvol` `AssetLoader`, `GpuTvol` `RenderAsset`, reusable `tvol_sample.wgsl` (3D + 4D), and a raymarching example with orbit controls and a VRAM overlay.
+- `bevy_tvol` — `TvolAsset`, `.tvol` `AssetLoader`, `GpuTvol` `RenderAsset`, reusable `tvol_sample.wgsl` (3D + 4D), a headless `wgpu` GPU benchmark, and raymarching examples (SDF and 4D animated smoke) with orbit controls and VRAM overlays.
 - `tvol-cli` — the `tvol` command-line tool: `compress`, `inspect`, `bench`.
 
 ## What this is NOT
@@ -32,8 +32,16 @@ cargo run --release -p tvol-core --bin bench -- --quick
 # Compile-check all examples
 cargo check --workspace --examples
 
+# Headless GPU benchmark: real wgpu sampler vs dense Texture3D, with CPU verification
+cargo run --release -p bevy_tvol --example bench_gpu
+# Force a backend or resize the workload
+cargo run --release -p bevy_tvol --example bench_gpu -- --backend dx12 --samples 4194304
+
 # Bevy example: compress/load a .tvol SDF, raymarch it, orbit the camera
 cargo run -p bevy_tvol --example volumetric_sdf
+
+# Bevy example: 4D animated smoke, continuous temporal loop, orbit camera
+cargo run -p bevy_tvol --example animated_smoke_4d
 
 # CLI
 cargo run -p tvol-cli --bin tvol -- --help
@@ -201,6 +209,61 @@ Dense VRAM: 16,777,216 B (`f32`), 8,388,608 B (`f16`).
 
 The randomized path loses at most 0.04 dB of PSNR across all cases while compressing 256³ SDF **27.2x** (Tucker) and **28.8x** (TT) faster than the exact path. These are CPU reconstruction / sampling figures from `tvol-core`. They are not GPU timings.
 
+## Verified GPU benchmark summary
+
+Measured on this machine with the headless `bench_gpu` example (no window, no user input):
+
+```bash
+cargo run --release -p bevy_tvol --example bench_gpu
+```
+
+- GPU: **AMD Radeon RX 9070 XT** (`DiscreteGpu`), backend **Vulkan**, driver `AMD proprietary driver 26.12.1 (LLPC)`, `wgpu 30.0.2`, timestamp queries enabled (10 ns period).
+- CPU: AMD Ryzen 9 9950X, 64 GB RAM, `rustc 1.99.1`, release profile.
+- 1,048,576 random point samples per dispatch, median of three batches of 12 dispatches. The dense baseline is a hardware-filtered `Texture3D` (`R16Float` / `R32Float`); the 4D baseline stacks time slices along z and blends two filtered fetches.
+- Numerical check: 16,384 samples are read back from the GPU and compared with CPU `tvol-core` sampling of the *same* serialized payload, so `f16` quantization is identical on both sides.
+
+### Point sampling, 1,048,576 samples per dispatch
+
+| Case | `.tvol` VRAM | dense f16 VRAM | dense f32 VRAM | VRAM ratio f16 / f32 | `.tvol` ms | dense f16 ms | dense f32 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Tucker 3D f32 | 25,424 B | 4,194,304 B | 8,388,608 B | 165.0x / 329.9x | 18.805 | 0.044 | 0.052 |
+| Tucker 3D f16 | 12,752 B | 4,194,304 B | 8,388,608 B | 328.9x / 657.8x | 27.691 | 0.044 | 0.052 |
+| TT 3D f32 | 147,536 B | 4,194,304 B | 8,388,608 B | 28.4x / 56.9x | 21.676 | 0.044 | 0.052 |
+| TT 3D f16 | 73,808 B | 4,194,304 B | 8,388,608 B | 56.8x / 113.7x | 10.882 | 0.044 | 0.052 |
+| Tucker 4D f32 | 18,896 B | 8,388,608 B | 16,777,216 B | 443.9x / 887.9x | 30.009 | 0.081 | 0.262 |
+| Tucker 4D f16 | 9,488 B | 8,388,608 B | 16,777,216 B | 884.1x / 1768.3x | 49.991 | 0.081 | 0.260 |
+| TT 4D f32 | 49,232 B | 8,388,608 B | 16,777,216 B | 170.4x / 340.8x | 3.957 | 0.081 | 0.274 |
+| TT 4D f16 | 24,656 B | 8,388,608 B | 16,777,216 B | 340.2x / 680.5x | 3.292 | 0.082 | 0.275 |
+
+`.tvol` VRAM includes the 80-byte uniform header plus the packed payload; the dense column is the full hardware-filtered texture.
+
+### GPU readback vs CPU `tvol-core`
+
+| Case | `.tvol` RMSE | `.tvol` max abs |
+| --- | ---: | ---: |
+| Tucker 3D f32 / f16 | 3.139e-8 / 2.949e-8 | 1.788e-7 / 1.788e-7 |
+| TT 3D f32 / f16 | 2.341e-8 / 2.119e-8 | 1.192e-7 / 1.192e-7 |
+| Tucker 4D f32 / f16 | 1.628e-8 / 1.474e-8 | 1.788e-7 / 1.192e-7 |
+| TT 4D f32 / f16 | 9.252e-9 / 8.349e-9 | 5.960e-8 / 5.960e-8 |
+
+The WGSL sampler matches the CPU math to under 3.2e-8 RMSE on every variant. For reference, the dense texture readback differs from CPU trilinear by 6.5e-5 RMSE (`R16Float`) and 1.7e-5 (`R32Float`) on 3D, 2.5e-5 / 1.9e-5 on 4D: that is the texture units' subtexel precision plus `f16` storage, not a shader bug.
+
+### 1920x1080 raymarch, 16 steps, `f16` payload
+
+| Case | `.tvol` ms/frame | `.tvol` FPS | dense f16 ms/frame | dense FPS | `.tvol` slowdown |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Tucker 3D | 258.262 | 3.9 | 0.096 | 10,408 | 2688x |
+| Tucker 4D | 447.999 | 2.2 | 0.177 | 5,651 | 2532x |
+
+### What the GPU numbers actually say
+
+- **VRAM is the win.** `.tvol` is 28x to 1768x smaller than the dense filtered texture, and it scales with rank rather than resolution. The dense texture grows cubically (16.8 MB for 64³ x 16, 67 MB for 256³), while the compressed payload grows with the factor sizes.
+- **Latency is the tradeoff.** Hardware-filtered `Texture3D` fetches beat factor reconstruction by roughly 40x (TT 4D f16) to 630x (Tucker 3D f16) for random point sampling, and by 2532-2688x in the coherent 1080p raymarch (the dense fetch is cache-friendly there, and the raymarch volume uses lower ranks). The sampler does 8 corner reconstructions of `r0*r1*r2` (`r0*r1*r2*r3` for 4D) multiply-adds each plus interpolation; texture units do trilinear in fixed-function silicon.
+- **`f16` is a memory win, not reliably a speed win.** Halving the payload helped TT (TT 3D 21.7 -> 10.9 ms, TT 4D 4.0 -> 3.3 ms), but `unpack2x16float` made Tucker slower (18.8 -> 27.7 ms for 3D, 30.0 -> 50.0 ms for 4D). That is consistent with TT being load-bound while Tucker is dominated by the core contraction arithmetic, though this run does not profile the kernels. Use `f16` to save VRAM, not to guarantee speed.
+- **The GPU check is not a syntax check.** Comparing readbacks against CPU sampling caught a real WGSL bug: the 4D path detected "static" with `r3 == 0`, but TT 4D keeps its temporal rank in `r2`, so TT 4D silently sampled as 3D (0.175 RMSE, max error 0.74). It now keys on `nt <= 1`; TT 4D is 9.3e-9 RMSE after the fix.
+- **Backend matters.** DX12 on the same GPU and driver was much slower for the Tucker `.tvol` path (Tucker 3D f32 45.9 ms vs 18.8 ms on Vulkan; 1080p raymarch 843 ms vs 258 ms), while TT 3D f32 was faster on DX12 (13.9 ms vs 21.7 ms). The table above is Vulkan.
+- The raymarch workload is fixed at 16 steps; slowdown scales roughly linearly with step count. It is a dispatch-only figure, not a full Bevy frame.
+
 ## Honest limits
 
 - High-frequency, random, or discontinuous volumes need ranks that approach the dense size. Compression then stops being useful (see the stress case: 128x ratio at 19.5 dB).
@@ -210,8 +273,9 @@ The randomized path loses at most 0.04 dB of PSNR across all cases while compres
 - 4D sampling reconstructs eight spatial corners; temporal interpolation is done in factor space. It is not free: expect roughly one extra contraction per sample.
 - The WGSL TT path currently assumes ranks `<= 64` because intermediate vectors live in fixed-size function arrays.
 - `f16` storage halves payload size and adds quantization error on top of the low-rank approximation.
+- Reconstructing a sample from factors is 2-3 orders of magnitude slower than a hardware-filtered dense texture fetch on the same GPU (see the GPU summary). `.tvol` trades sampling latency for VRAM; it is not a faster sampler.
 - Gram-matrix SVD is accurate enough for these graphics fields and is not a general-purpose LAPACK replacement.
-- The Bevy example is a compile-checked raymarcher. This environment did not run a full interactive GPU session as part of the recorded benchmark table.
+- The Bevy examples (`volumetric_sdf`, `animated_smoke_4d`) are compile-checked. The headless `bench_gpu` example does run the sampler on the GPU and verifies it against the CPU, but a full interactive Bevy session was not part of the recorded tables.
 
 ## License
 
