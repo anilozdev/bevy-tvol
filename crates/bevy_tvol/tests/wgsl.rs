@@ -11,6 +11,49 @@ fn validate_wgsl(source: &str, label: &str) {
         .unwrap_or_else(|e| panic!("{label} failed validation: {e}"));
 }
 
+/// Import path of the shared sampler, matching the embedded shader path
+/// registered by `TvolPlugin`.
+const TVOL_SAMPLE_IMPORT: &str = "bevy_tvol::shaders::tvol_sample";
+
+/// Compile an example shader as WESL against the shared `tvol_sample.wgsl`
+/// module and return the composed WGSL.
+///
+/// This fails if the example stops importing the shared sampler or starts
+/// declaring its own `tvol_*` helpers again, so the examples cannot drift from
+/// the crate's sampler unnoticed.
+fn compile_example(source: &str, module: &str, label: &str) -> String {
+    assert!(
+        source.contains(&format!("import {TVOL_SAMPLE_IMPORT}")),
+        "{label} must import the shared sampler from {TVOL_SAMPLE_IMPORT}"
+    );
+    assert!(
+        !source.contains("fn tvol_"),
+        "{label} must not duplicate sampler functions from tvol_sample.wgsl"
+    );
+    let material_group = bevy::pbr::MATERIAL_BIND_GROUP_INDEX;
+    assert!(
+        source.contains(&format!("@group({material_group})")),
+        "{label} must bind material resources at group {material_group}"
+    );
+
+    let lib = include_str!("../shaders/tvol_sample.wgsl");
+    let root: wesl::syntax::ModulePath = format!("package::{module}").parse().unwrap();
+    let mut resolver = wesl::resolver::VirtualResolver::new();
+    resolver.add_module(TVOL_SAMPLE_IMPORT.parse().unwrap(), lib.into());
+    resolver.add_module(root.clone(), source.into());
+
+    // Match the options Bevy's shader cache uses for WESL assets.
+    let options = wesl::CompileOptions {
+        imports: true,
+        condcomp: true,
+        visibility: false,
+        ..Default::default()
+    };
+    let compiled = wesl::compile(&root, &options, &resolver)
+        .unwrap_or_else(|e| panic!("{label} failed WESL compilation: {e}"));
+    compiled.syntax.to_string()
+}
+
 #[test]
 fn tvol_sample_wgsl_parses_with_required_bindings() {
     let lib = include_str!("../shaders/tvol_sample.wgsl");
@@ -51,12 +94,14 @@ fn probe4() -> @location(0) vec4<f32> {{
 
 #[test]
 fn volumetric_sdf_example_shader_validates() {
-    let source = include_str!("../assets/shaders/volumetric_sdf.wgsl");
-    validate_wgsl(source, "volumetric_sdf.wgsl");
+    let source = include_str!("../assets/shaders/volumetric_sdf.wesl");
+    let composed = compile_example(source, "volumetric_sdf", "volumetric_sdf.wesl");
+    validate_wgsl(&composed, "volumetric_sdf.wesl");
 }
 
 #[test]
 fn animated_smoke_4d_example_shader_validates() {
-    let source = include_str!("../assets/shaders/animated_smoke_4d.wgsl");
-    validate_wgsl(source, "animated_smoke_4d.wgsl");
+    let source = include_str!("../assets/shaders/animated_smoke_4d.wesl");
+    let composed = compile_example(source, "animated_smoke_4d", "animated_smoke_4d.wesl");
+    validate_wgsl(&composed, "animated_smoke_4d.wesl");
 }

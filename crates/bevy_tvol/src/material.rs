@@ -31,11 +31,11 @@ pub struct TvolMaterial {
 
 impl bevy::pbr::Material for TvolMaterial {
     fn vertex_shader() -> ShaderRef {
-        "shaders/volumetric_sdf.wgsl".into()
+        "shaders/volumetric_sdf.wesl".into()
     }
 
     fn fragment_shader() -> ShaderRef {
-        "shaders/volumetric_sdf.wgsl".into()
+        "shaders/volumetric_sdf.wesl".into()
     }
 }
 

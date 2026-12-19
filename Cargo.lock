@@ -1797,6 +1797,7 @@ dependencies = [
  "naga 31.0.1",
  "thiserror 2.0.21",
  "tvol-core",
+ "wesl",
  "wgpu",
 ]
 

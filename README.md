@@ -9,7 +9,7 @@ Tucker (HOSVD) and Tensor-Train (TT-SVD) compression for 3D and 4D (animated) vo
 The workspace has three crates:
 
 - `tvol-core` — compression (exact and randomized SVD), reconstruction, continuous 3D/4D sampling, `.tvol` serialization, and the benchmark binary. No Bevy dependency.
-- `bevy_tvol` — `TvolAsset`, `.tvol` `AssetLoader`, `GpuTvol` `RenderAsset`, reusable `tvol_sample.wgsl` (3D + 4D), a headless `wgpu` GPU benchmark, and raymarching examples (SDF and 4D animated smoke) with orbit controls and VRAM overlays.
+- `bevy_tvol` — `TvolAsset`, `.tvol` `AssetLoader`, `GpuTvol` `RenderAsset`, reusable `tvol_sample.wgsl` (3D + 4D) registered as the WESL module `bevy_tvol::shaders::tvol_sample`, a headless `wgpu` GPU benchmark, and raymarching examples (SDF and 4D animated smoke) with orbit controls and VRAM overlays. The example shaders import the shared sampler instead of copying it, so they always use the same factor-space code as the crate.
 - `tvol-cli` — the `tvol` command-line tool: `compress`, `inspect`, `bench`.
 
 ## What this is NOT
@@ -308,7 +308,7 @@ Same machine, same bench, the v0.3 shader re-measured in the same session agains
 - `f16` storage halves payload size and adds quantization error on top of the low-rank approximation.
 - Reconstructing a sample from factors is still roughly 20x-400x slower than a hardware-filtered dense texture fetch on the same GPU (see the GPU summary). `.tvol` trades sampling latency for VRAM; it is not a faster sampler.
 - Gram-matrix SVD is accurate enough for these graphics fields and is not a general-purpose LAPACK replacement.
-- The Bevy examples (`volumetric_sdf`, `animated_smoke_4d`) are compile-checked. The headless `bench_gpu` example does run the sampler on the GPU and verifies it against the CPU, but a full interactive Bevy session was not part of the recorded tables.
+- The Bevy examples (`volumetric_sdf`, `animated_smoke_4d`) import the shared sampler and are validated in tests (WESL composition plus naga validation). The headless `bench_gpu` example does run the sampler on the GPU and verifies it against the CPU, but a full interactive Bevy session was not part of the recorded tables.
 
 ## License
 

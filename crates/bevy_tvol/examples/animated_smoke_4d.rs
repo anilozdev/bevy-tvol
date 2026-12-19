@@ -100,11 +100,11 @@ struct SmokeMaterial {
 
 impl Material for SmokeMaterial {
     fn vertex_shader() -> ShaderRef {
-        "shaders/animated_smoke_4d.wgsl".into()
+        "shaders/animated_smoke_4d.wesl".into()
     }
 
     fn fragment_shader() -> ShaderRef {
-        "shaders/animated_smoke_4d.wgsl".into()
+        "shaders/animated_smoke_4d.wesl".into()
     }
 }
 

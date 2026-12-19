@@ -17,6 +17,7 @@ half = { workspace = true }
 
 [dev-dependencies]
 naga = { workspace = true }
+wesl = { version = "0.6", features = ["naga-ext"] }
 wgpu = "30"
 futures-lite = "2"
 
