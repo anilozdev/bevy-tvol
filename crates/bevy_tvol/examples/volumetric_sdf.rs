@@ -1,4 +1,7 @@
 //! Load a compressed `.tvol` SDF and raymarch it with on-the-fly WGSL sampling.
+//!
+//! Controls: arrow keys orbit the camera, +/- zoom, and the on-screen overlay
+//! reports dense vs compressed VRAM once the asset is bound.
 
 use std::fs;
 use std::path::PathBuf;
@@ -19,8 +22,12 @@ fn main() {
             ..default()
         }))
         .add_plugins(TvolPlugin)
+        .init_resource::<Orbit>()
         .add_systems(Startup, (ensure_demo_asset, setup).chain())
-        .add_systems(Update, (bind_loaded_volume, update_draw_params).chain())
+        .add_systems(
+            Update,
+            (bind_loaded_volume, update_draw_params, orbit_camera).chain(),
+        )
         .run();
 }
 
@@ -52,7 +59,25 @@ fn ensure_demo_asset() {
 struct DemoHandles {
     volume: Handle<TvolAsset>,
     material: Handle<TvolMaterial>,
+    overlay: Option<Entity>,
     bound: bool,
+}
+
+#[derive(Resource)]
+struct Orbit {
+    yaw: f32,
+    pitch: f32,
+    radius: f32,
+}
+
+impl Default for Orbit {
+    fn default() -> Self {
+        Self {
+            yaw: 0.7,
+            pitch: 0.45,
+            radius: 4.0,
+        }
+    }
 }
 
 fn setup(
@@ -64,7 +89,7 @@ fn setup(
 ) {
     let volume = asset_server.load("demo_sdf.tvol");
     // Placeholder buffers until the `.tvol` asset finishes loading.
-    let header = buffers.add(ShaderBuffer::from(vec![0u32; 18]));
+    let header = buffers.add(ShaderBuffer::from(vec![0u32; 20]));
     let data = buffers.add(ShaderBuffer::from(vec![0u32; 4]));
     let material = materials.add(TvolMaterial {
         header,
@@ -91,9 +116,28 @@ fn setup(
         DirectionalLight::default(),
         Transform::from_xyz(3.0, 6.0, 2.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
+
+    let overlay = commands
+        .spawn((
+            Text::new("loading .tvol ..."),
+            TextFont {
+                font_size: bevy::text::FontSize::Px(18.0),
+                ..default()
+            },
+            TextColor(Color::WHITE),
+            Node {
+                position_type: PositionType::Absolute,
+                top: Val::Px(10.0),
+                left: Val::Px(10.0),
+                ..default()
+            },
+        ))
+        .id();
+
     commands.insert_resource(DemoHandles {
         volume,
         material,
+        overlay: Some(overlay),
         bound: false,
     });
 }
@@ -103,6 +147,7 @@ fn bind_loaded_volume(
     volumes: Res<Assets<TvolAsset>>,
     mut materials: ResMut<Assets<TvolMaterial>>,
     mut buffers: ResMut<Assets<ShaderBuffer>>,
+    mut texts: Query<&mut Text>,
 ) {
     if handles.bound {
         return;
@@ -115,11 +160,33 @@ fn bind_loaded_volume(
         material.header = header;
         material.data = data;
         handles.bound = true;
-        info!(
-            "bound compressed .tvol ({} channels, dims {:?})",
-            asset.data.volume.channels(),
-            asset.data.volume.dims()
+
+        let dims = asset.data.volume.dims();
+        let frames = asset.data.volume.frames();
+        let channels = asset.data.volume.channels();
+        let dense_values = dims[0] * dims[1] * dims[2] * frames * channels;
+        let params = asset.data.volume.compressed_param_count();
+        let compressed_f16 = params * 2;
+        let dense_f32 = dense_values * 4;
+        let dense_f16 = dense_values * 2;
+        let summary = format!(
+            "dims {dims:?} x{frames} ch{channels}\n\
+             dense  f32 {:>10} B / f16 {:>10} B\n\
+             .tvol  f16 {:>10} B  ({} params)\n\
+             saving {:.1}x vs dense f32, {:.1}x vs dense f16",
+            dense_f32,
+            dense_f16,
+            compressed_f16,
+            params,
+            dense_f32 as f64 / compressed_f16 as f64,
+            dense_f16 as f64 / compressed_f16 as f64,
         );
+        info!("bound compressed .tvol:\n{summary}");
+        if let Some(entity) = handles.overlay {
+            if let Ok(mut text) = texts.get_mut(entity) {
+                *text = Text::new(summary);
+            }
+        }
     }
 }
 
@@ -144,4 +211,41 @@ fn update_draw_params(
     material.params.camera_pos = cam_tf.translation().extend(1.0);
     material.params.model = cube_tf.to_matrix();
     material.params.inv_model = cube_tf.to_matrix().inverse();
+}
+
+fn orbit_camera(
+    keys: Res<ButtonInput<KeyCode>>,
+    time: Res<Time>,
+    mut orbit: ResMut<Orbit>,
+    mut cameras: Query<&mut Transform, With<Camera3d>>,
+) {
+    let dt = time.delta_secs();
+    let angular = 1.4 * dt;
+    if keys.pressed(KeyCode::ArrowLeft) || keys.pressed(KeyCode::KeyA) {
+        orbit.yaw -= angular;
+    }
+    if keys.pressed(KeyCode::ArrowRight) || keys.pressed(KeyCode::KeyD) {
+        orbit.yaw += angular;
+    }
+    if keys.pressed(KeyCode::ArrowUp) || keys.pressed(KeyCode::KeyW) {
+        orbit.pitch = (orbit.pitch + angular).min(1.5);
+    }
+    if keys.pressed(KeyCode::ArrowDown) || keys.pressed(KeyCode::KeyS) {
+        orbit.pitch = (orbit.pitch - angular).max(-1.5);
+    }
+    if keys.pressed(KeyCode::Equal) || keys.pressed(KeyCode::KeyE) {
+        orbit.radius = (orbit.radius - 2.0 * dt).max(1.8);
+    }
+    if keys.pressed(KeyCode::Minus) || keys.pressed(KeyCode::KeyQ) {
+        orbit.radius = (orbit.radius + 2.0 * dt).min(12.0);
+    }
+
+    let offset = Vec3::new(
+        orbit.radius * orbit.pitch.cos() * orbit.yaw.sin(),
+        orbit.radius * orbit.pitch.sin(),
+        orbit.radius * orbit.pitch.cos() * orbit.yaw.cos(),
+    );
+    if let Ok(mut transform) = cameras.single_mut() {
+        *transform = Transform::from_translation(offset).looking_at(Vec3::ZERO, Vec3::Y);
+    }
 }

@@ -1,0 +1,17 @@
+[package]
+name = "tvol-cli"
+description = "Command-line tool for compressing, inspecting and benchmarking `.tvol` volumes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "tvol"
+path = "src/main.rs"
+
+[dependencies]
+tvol-core = { workspace = true }
+half = { workspace = true }

@@ -10,6 +10,9 @@ use tvol_core::CompressedVolume;
 use crate::asset::TvolAsset;
 
 /// GPU-side header matching `TvolHeader` in `tvol_sample.wgsl`.
+///
+/// Word layout: `[method, dtype, channels, nx, ny, nz, r0, r1, r2, r3, nt, pad,
+/// domain_min.xyz, 0, domain_max.xyz, 0]`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct GpuTvolHeader {
@@ -22,6 +25,8 @@ pub struct GpuTvolHeader {
     pub r0: u32,
     pub r1: u32,
     pub r2: u32,
+    pub r3: u32,
+    pub nt: u32,
     pub pad: u32,
     pub domain_min: [f32; 4],
     pub domain_max: [f32; 4],
@@ -29,14 +34,31 @@ pub struct GpuTvolHeader {
 
 impl GpuTvolHeader {
     pub fn from_asset(asset: &TvolAsset) -> Self {
-        let (method, ranks) = match &asset.data.volume {
+        let (method, ranks, nt) = match &asset.data.volume {
             CompressedVolume::Tucker(v) => (
                 CompressionMethod::Tucker as u32,
-                [v.ranks[0] as u32, v.ranks[1] as u32, v.ranks[2] as u32],
+                [v.ranks[0] as u32, v.ranks[1] as u32, v.ranks[2] as u32, 0],
+                1,
             ),
             CompressedVolume::TensorTrain(v) => (
                 CompressionMethod::TensorTrain as u32,
-                [v.ranks[0] as u32, v.ranks[1] as u32, 0],
+                [v.ranks[0] as u32, v.ranks[1] as u32, 0, 0],
+                1,
+            ),
+            CompressedVolume::Tucker4(v) => (
+                CompressionMethod::Tucker as u32,
+                [
+                    v.ranks[0] as u32,
+                    v.ranks[1] as u32,
+                    v.ranks[2] as u32,
+                    v.ranks[3] as u32,
+                ],
+                v.dims[3] as u32,
+            ),
+            CompressedVolume::TensorTrain4(v) => (
+                CompressionMethod::TensorTrain as u32,
+                [v.ranks[0] as u32, v.ranks[1] as u32, v.ranks[2] as u32, 0],
+                v.dims[3] as u32,
             ),
         };
         let dims = asset.data.volume.dims();
@@ -50,6 +72,8 @@ impl GpuTvolHeader {
             r0: ranks[0],
             r1: ranks[1],
             r2: ranks[2],
+            r3: ranks[3],
+            nt,
             pad: 0,
             domain_min: [
                 asset.data.domain_min[0],

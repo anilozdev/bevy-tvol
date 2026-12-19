@@ -90,6 +90,37 @@ pub fn high_frequency_stress(dims: [usize; 3]) -> DenseVolume {
     .expect("stress dims")
 }
 
+/// Animated volumetric smoke / cloud density in `[0, 1]`.
+///
+/// The field loops seamlessly over `frames` time slices: the noise domain is
+/// warped by periodic functions of the normalized time, so frame `frames`
+/// matches frame 0.
+pub fn animated_smoke(dims: [usize; 3], frames: usize) -> crate::dense::DenseVolume4 {
+    let frames = frames.max(1);
+    crate::dense::DenseVolume4::from_fn([dims[0], dims[1], dims[2], frames], 1, |x, y, z, t, _| {
+        let px = grid_coord(x, dims[0]);
+        let py = grid_coord(y, dims[1]);
+        let pz = grid_coord(z, dims[2]);
+        let tau = if frames <= 1 {
+            0.0
+        } else {
+            (t as f32 / frames as f32) * std::f32::consts::TAU
+        };
+        // Periodic domain warp: billowing, slowly rotating plume.
+        let wx = px * 1.7 + 0.22 * (tau.sin() + py * 1.4);
+        let wy = py * 1.7 + 0.22 * (tau * 0.5).sin() + 0.12 * tau.cos();
+        let wz = pz * 1.7 + 0.22 * (tau * 1.3).cos();
+        let base = fbm(wx, wy, wz, 4);
+        let envelope = (-(px * px + pz * pz) * 1.9 - (py * 0.9).powi(2) * 1.3).exp();
+        let cx = 0.18 * tau.sin();
+        let cz = 0.18 * tau.cos();
+        let plume = (-((px - cx).powi(2) + (pz - cz).powi(2)) * 5.0).exp()
+            * (0.55 + 0.45 * py).clamp(0.0, 1.0);
+        ((base * 0.85 + plume * 0.45) * envelope).clamp(0.0, 1.0)
+    })
+    .expect("smoke dims")
+}
+
 fn fbm(mut x: f32, mut y: f32, mut z: f32, octaves: u32) -> f32 {
     let mut amp = 0.5;
     let mut sum = 0.0;

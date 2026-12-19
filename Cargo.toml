@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/tvol-core", "crates/bevy_tvol"]
-default-members = ["crates/tvol-core", "crates/bevy_tvol"]
+members = ["crates/tvol-core", "crates/bevy_tvol", "crates/tvol-cli"]
+default-members = ["crates/tvol-core", "crates/bevy_tvol", "crates/tvol-cli"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://origin.cursor.com/git/hocestnonsatis/tmp-81133a8c221e722a"
@@ -15,5 +15,6 @@ authors = ["bevy-tvol contributors"]
 half = { version = "2.7", features = ["bytemuck"] }
 bytemuck = { version = "1.24", features = ["derive"] }
 thiserror = "2.0"
+rayon = "1.12"
 tvol-core = { path = "crates/tvol-core" }
 naga = { version = "31.0", default-features = false, features = ["wgsl-in"] }

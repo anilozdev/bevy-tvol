@@ -15,16 +15,24 @@ pub mod sample;
 pub mod tt;
 pub mod tucker;
 
-pub use dense::{world_to_grid, DenseVolume};
+pub use dense::{world_to_grid, DenseVolume, DenseVolume4};
 pub use error::{Result, TvolError};
 pub use format::{
     deserialize_tvol, serialize_tvol, CompressionMethod, StorageDtype, TvolAssetData, TVOL_MAGIC,
     TVOL_VERSION,
 };
-pub use metrics::{compare_volumes, ErrorMetrics};
-pub use sample::CompressedVolume;
-pub use tt::{compress_tt, TtVolume};
-pub use tucker::{compress_tucker, CompressTarget, TuckerVolume};
+pub use linalg::{RandomizedSvd, SvdPlan};
+pub use metrics::{compare_volumes, compare_volumes4, ErrorMetrics};
+pub use sample::{CompressedVolume, VoxelSource};
+pub use tt::{
+    compress_tt, compress_tt4, compress_tt4_exact, compress_tt4_with, compress_tt_exact,
+    compress_tt_with, TtVolume, TtVolume4,
+};
+pub use tucker::{
+    compress_tucker, compress_tucker4, compress_tucker4_exact, compress_tucker4_with,
+    compress_tucker_exact, compress_tucker_with, CompressOptions, CompressTarget, CompressTarget4,
+    TuckerVolume, TuckerVolume4,
+};
 
 /// Compress with Tucker/HOSVD and wrap the result as a [`CompressedVolume`].
 pub fn compress_tucker_volume(

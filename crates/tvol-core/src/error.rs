@@ -9,6 +9,12 @@ pub enum TvolError {
         channels: usize,
         data_len: usize,
     },
+    #[error("invalid 4D volume shape: dims={dims:?}, channels={channels}, data_len={data_len}")]
+    InvalidShape4 {
+        dims: [usize; 4],
+        channels: usize,
+        data_len: usize,
+    },
     #[error("rank {rank} is invalid for mode size {size}")]
     InvalidRank { rank: usize, size: usize },
     #[error("relative error tolerance must be in (0, 1], got {0}")]

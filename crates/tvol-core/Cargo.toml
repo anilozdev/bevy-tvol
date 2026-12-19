@@ -8,10 +8,16 @@ repository.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 
+[features]
+default = ["parallel"]
+# Multi-threaded sketch products and core contractions via Rayon.
+parallel = ["dep:rayon"]
+
 [dependencies]
 half = { workspace = true }
 bytemuck = { workspace = true }
 thiserror = { workspace = true }
+rayon = { workspace = true, optional = true }
 
 [[bin]]
 name = "bench"

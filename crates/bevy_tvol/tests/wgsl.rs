@@ -22,11 +22,31 @@ fn tvol_sample_wgsl_parses_with_required_bindings() {
 @fragment
 fn probe() -> @location(0) vec4<f32> {{
     let v = tvol_sample_world(tvol_header, vec3<f32>(0.0, 0.0, 0.0), 0u);
-    return vec4<f32>(v, v, v, 1.0);
+    let v4 = tvol_sample_world4(tvol_header, vec3<f32>(0.0, 0.0, 0.0), 0.5, 0u);
+    return vec4<f32>(v, v4, v, 1.0);
 }}
 "
     );
     validate_wgsl(&wrapped, "tvol_sample.wgsl");
+}
+
+#[test]
+fn tvol_sample_wgsl_4d_grid_probe_validates() {
+    let lib = include_str!("../shaders/tvol_sample.wgsl");
+    let wrapped = format!(
+        "{lib}\n
+@group(0) @binding(0) var<uniform> tvol_header: TvolHeader;
+@group(0) @binding(1) var<storage, read> tvol_data: array<u32>;
+
+@fragment
+fn probe4() -> @location(0) vec4<f32> {{
+    let g = vec4<f32>(3.5, 4.25, 5.75, 7.5);
+    let a = tvol_sample_grid4(tvol_header, g, 0u);
+    return vec4<f32>(a, a, a, 1.0);
+}}
+"
+    );
+    validate_wgsl(&wrapped, "tvol_sample.wgsl 4D");
 }
 
 #[test]

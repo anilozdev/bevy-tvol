@@ -11,6 +11,8 @@ struct TvolHeader {
     r0: u32,
     r1: u32,
     r2: u32,
+    r3: u32,
+    nt: u32,
     _pad: u32,
     domain_min: vec4<f32>,
     domain_max: vec4<f32>,
@@ -47,9 +49,11 @@ fn load_header() -> TvolHeader {
     h.r0 = header_u32(6u);
     h.r1 = header_u32(7u);
     h.r2 = header_u32(8u);
-    h._pad = header_u32(9u);
-    h.domain_min = vec4<f32>(header_f32(10u), header_f32(11u), header_f32(12u), header_f32(13u));
-    h.domain_max = vec4<f32>(header_f32(14u), header_f32(15u), header_f32(16u), header_f32(17u));
+    h.r3 = header_u32(9u);
+    h.nt = header_u32(10u);
+    h._pad = header_u32(11u);
+    h.domain_min = vec4<f32>(header_f32(12u), header_f32(13u), header_f32(14u), header_f32(15u));
+    h.domain_max = vec4<f32>(header_f32(16u), header_f32(17u), header_f32(18u), header_f32(19u));
     return h;
 }
 
