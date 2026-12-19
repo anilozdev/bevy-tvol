@@ -1,0 +1,20 @@
+[package]
+name = "tvol-core"
+description = "Tucker (HOSVD) and Tensor-Train compression for 3D volumetric fields"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[dependencies]
+half = { workspace = true }
+bytemuck = { workspace = true }
+thiserror = { workspace = true }
+
+[[bin]]
+name = "bench"
+path = "src/bin/bench.rs"
+
+[dev-dependencies]

@@ -1,0 +1,23 @@
+[package]
+name = "bevy_tvol"
+description = "Bevy plugin for on-the-fly Tucker / Tensor-Train volumetric sampling"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[dependencies]
+tvol-core = { workspace = true }
+bevy = { version = "0.20.1", default-features = true }
+bytemuck = { workspace = true }
+thiserror = { workspace = true }
+half = { workspace = true }
+
+[dev-dependencies]
+naga = { workspace = true }
+
+[[example]]
+name = "volumetric_sdf"
+path = "examples/volumetric_sdf.rs"

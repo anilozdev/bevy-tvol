@@ -1,0 +1,10 @@
+/target
+**/*.rs.bk
+Cargo.lock.bak
+.idea
+.vscode
+*.swp
+.DS_Store
+/crates/bevy_tvol/assets/*.tvol
+!/crates/bevy_tvol/assets/.gitkeep
+/assets/*.tvol
