@@ -5,14 +5,22 @@
 //   tvol_data   : array<u32>   // f32 bit patterns, or packed f16 pairs
 //
 // Grid coordinates are continuous voxel indices in [0, dim-1].
-// Sampling reconstructs the neighboring voxels from the compressed factors and
-// then applies (tri/quadri)linear interpolation. Dense 3D/4D textures are never
-// materialized.
+//
+// Both Tucker and Tensor-Train reconstruction are multilinear in every factor
+// row / core slice, so trilinear (or quadrilinear) interpolation of the
+// reconstructed volume is exactly equal to interpolating the adjacent factor
+// rows first and contracting once. Sampling therefore mixes the two factor rows
+// per axis, then performs a single contraction: one core pass instead of eight.
+// Dense 3D/4D textures are never materialized.
 //
 // 4D volumes carry a time axis: `nt` time slices and rank `r3` on the temporal
-// mode. Temporal interpolation is done on the factor row (Tucker) or the last
-// core (TT), which is mathematically identical to interpolating the
-// reconstructed voxels because reconstruction is linear in those values.
+// mode. The temporal factor row (Tucker) or last core slice (TT) is blended the
+// same way, which is mathematically identical to interpolating the
+// reconstructed voxels.
+//
+// Factor ranks are capped at TVOL_MAX_RANK by the local factor arrays.
+
+const TVOL_MAX_RANK: u32 = 64u;
 
 struct TvolHeader {
     method: u32,      // 1 = Tucker, 2 = Tensor-Train
@@ -43,6 +51,49 @@ fn tvol_load(dtype: u32, index: u32) -> f32 {
     return pair.y;
 }
 
+// Linear blend of two stored values (used to interpolate factor rows).
+fn tvol_mix(dtype: u32, a: u32, b: u32, t: f32) -> f32 {
+    return mix(tvol_load(dtype, a), tvol_load(dtype, b), t);
+}
+
+// Two consecutive stored values starting at an even index. For packed f16 this
+// is a single word load plus one unpack; for f32 it is just two loads.
+fn tvol_load_pair(dtype: u32, index: u32) -> vec2<f32> {
+    if dtype == 1u {
+        return vec2<f32>(bitcast<f32>(tvol_data[index]), bitcast<f32>(tvol_data[index + 1u]));
+    }
+    return unpack2x16float(tvol_data[index / 2u]);
+}
+
+// Sum_a core[a] * row[a] for one contiguous core row.
+fn tvol_dot_row(dtype: u32, g_base: u32, r: u32, row: ptr<function, array<f32, TVOL_MAX_RANK>>) -> f32 {
+    var sum = 0.0;
+    if dtype == 2u {
+        var a = 0u;
+        if (g_base & 1u) == 1u {
+            sum = fma(tvol_load(2u, g_base), (*row)[0], sum);
+            a = 1u;
+        }
+        loop {
+            if a + 1u >= r {
+                break;
+            }
+            let gp = tvol_load_pair(2u, g_base + a);
+            sum = fma(gp.x, (*row)[a], sum);
+            sum = fma(gp.y, (*row)[a + 1u], sum);
+            a = a + 2u;
+        }
+        if a < r {
+            sum = fma(tvol_load(2u, g_base + a), (*row)[a], sum);
+        }
+        return sum;
+    }
+    for (var a = 0u; a < r; a = a + 1u) {
+        sum = fma(tvol_load(1u, g_base + a), (*row)[a], sum);
+    }
+    return sum;
+}
+
 fn tvol_axis_lerp(g: f32, n: u32) -> vec3<f32> {
     if n <= 1u {
         return vec3<f32>(0.0, 0.0, 0.0);
@@ -71,84 +122,226 @@ fn tvol_tucker_offsets(header: TvolHeader) -> vec4<u32> {
     return vec4<u32>(0u, n_ux, n_ux + n_uy, n_ux + n_uy + n_uz);
 }
 
-fn tvol_reconstruct_tucker(header: TvolHeader, x: u32, y: u32, z: u32, channel: u32) -> f32 {
+// ---------------------------------------------------------------------------
+// Tucker: mix the two adjacent factor rows per axis, then contract once.
+// ---------------------------------------------------------------------------
+
+fn tvol_sample_tucker3(
+    header: TvolHeader,
+    ax: vec3<f32>,
+    ay: vec3<f32>,
+    az: vec3<f32>,
+    channel: u32,
+) -> f32 {
+    let r0 = header.r0;
+    let r1 = header.r1;
+    let r2 = header.r2;
     let off = tvol_tucker_offsets(header);
+    let x0 = u32(ax.x) * r0;
+    let x1 = u32(ax.y) * r0;
+    let y0 = u32(ay.x) * r1;
+    let y1 = u32(ay.y) * r1;
+    let z0 = u32(az.x) * r2;
+    let z1 = u32(az.y) * r2;
+
+    var ux: array<f32, TVOL_MAX_RANK>;
+    for (var a = 0u; a < r0; a = a + 1u) {
+        ux[a] = tvol_mix(header.dtype, off.x + x0 + a, off.x + x1 + a, ax.z);
+    }
+    var uy: array<f32, TVOL_MAX_RANK>;
+    for (var b = 0u; b < r1; b = b + 1u) {
+        uy[b] = tvol_mix(header.dtype, off.y + y0 + b, off.y + y1 + b, ay.z);
+    }
+    var uz: array<f32, TVOL_MAX_RANK>;
+    for (var d = 0u; d < r2; d = d + 1u) {
+        uz[d] = tvol_mix(header.dtype, off.z + z0 + d, off.z + z1 + d, az.z);
+    }
+
     var acc = 0.0;
-    for (var d = 0u; d < header.r2; d = d + 1u) {
-        let uz = tvol_load(header.dtype, off.z + z * header.r2 + d);
-        for (var b = 0u; b < header.r1; b = b + 1u) {
-            let uy = tvol_load(header.dtype, off.y + y * header.r1 + b);
-            let wyz = uy * uz;
-            for (var a = 0u; a < header.r0; a = a + 1u) {
-                let ux = tvol_load(header.dtype, off.x + x * header.r0 + a);
-                let g_index = a + header.r0 * (b + header.r1 * (d + header.r2 * channel));
-                let g = tvol_load(header.dtype, off.w + g_index);
-                acc = acc + g * ux * wyz;
-            }
+    for (var d = 0u; d < r2; d = d + 1u) {
+        var sum_b = 0.0;
+        for (var b = 0u; b < r1; b = b + 1u) {
+            let g_base = off.w + r0 * (b + r1 * (d + r2 * channel));
+            sum_b = fma(tvol_dot_row(header.dtype, g_base, r0, &ux), uy[b], sum_b);
         }
+        acc = fma(sum_b, uz[d], acc);
     }
     return acc;
 }
 
-fn tvol_reconstruct_tt(header: TvolHeader, x: u32, y: u32, z: u32, channel: u32) -> f32 {
+fn tvol_sample_tucker4(
+    header: TvolHeader,
+    ax: vec3<f32>,
+    ay: vec3<f32>,
+    az: vec3<f32>,
+    at: vec3<f32>,
+    channel: u32,
+) -> f32 {
+    let r0 = header.r0;
+    let r1 = header.r1;
+    let r2 = header.r2;
+    let r3 = header.r3;
+    let off = tvol_tucker_offsets(header);
+    let off_ut = off.w;
+    let off_g = off_ut + header.nt * r3;
+    let x0 = u32(ax.x) * r0;
+    let x1 = u32(ax.y) * r0;
+    let y0 = u32(ay.x) * r1;
+    let y1 = u32(ay.y) * r1;
+    let z0 = u32(az.x) * r2;
+    let z1 = u32(az.y) * r2;
+    let t0 = u32(at.x) * r3;
+    let t1 = u32(at.y) * r3;
+
+    var ux: array<f32, TVOL_MAX_RANK>;
+    for (var a = 0u; a < r0; a = a + 1u) {
+        ux[a] = tvol_mix(header.dtype, off.x + x0 + a, off.x + x1 + a, ax.z);
+    }
+    var uy: array<f32, TVOL_MAX_RANK>;
+    for (var b = 0u; b < r1; b = b + 1u) {
+        uy[b] = tvol_mix(header.dtype, off.y + y0 + b, off.y + y1 + b, ay.z);
+    }
+    var uz: array<f32, TVOL_MAX_RANK>;
+    for (var d = 0u; d < r2; d = d + 1u) {
+        uz[d] = tvol_mix(header.dtype, off.z + z0 + d, off.z + z1 + d, az.z);
+    }
+    var ut: array<f32, TVOL_MAX_RANK>;
+    for (var e = 0u; e < r3; e = e + 1u) {
+        ut[e] = tvol_mix(header.dtype, off_ut + t0 + e, off_ut + t1 + e, at.z);
+    }
+
+    var acc = 0.0;
+    for (var e = 0u; e < r3; e = e + 1u) {
+        var sum_d = 0.0;
+        for (var d = 0u; d < r2; d = d + 1u) {
+            var sum_b = 0.0;
+            for (var b = 0u; b < r1; b = b + 1u) {
+                let g_base = off_g + r0 * (b + r1 * (d + r2 * (e + r3 * channel)));
+                sum_b = fma(tvol_dot_row(header.dtype, g_base, r0, &ux), uy[b], sum_b);
+            }
+            sum_d = fma(sum_b, uz[d], sum_d);
+        }
+        acc = fma(sum_d, ut[e], acc);
+    }
+    return acc;
+}
+
+// ---------------------------------------------------------------------------
+// Tensor-Train: mix the two adjacent core slices per axis, then contract once.
+// ---------------------------------------------------------------------------
+
+fn tvol_sample_tt3(
+    header: TvolHeader,
+    ax: vec3<f32>,
+    ay: vec3<f32>,
+    az: vec3<f32>,
+    channel: u32,
+) -> f32 {
     let r1 = header.r0;
     let r2 = header.r1;
     let n_g1 = header.nx * r1;
     let n_g2 = r1 * header.ny * r2;
+    let x0 = u32(ax.x) * r1;
+    let x1 = u32(ax.y) * r1;
+    let y0 = u32(ay.x);
+    let y1 = u32(ay.y);
+    let z0 = u32(az.x);
+    let z1 = u32(az.y);
 
-    var v2: array<f32, 64>;
+    // g1 row interpolated along x.
+    var u1: array<f32, TVOL_MAX_RANK>;
+    for (var a = 0u; a < r1; a = a + 1u) {
+        u1[a] = tvol_mix(header.dtype, x0 + a, x1 + a, ax.z);
+    }
+
+    // v2[b] = sum_a u1[a] * mix(g2[a, y0, b], g2[a, y1, b], fy)
+    var v2: array<f32, TVOL_MAX_RANK>;
     for (var b = 0u; b < r2; b = b + 1u) {
         var acc = 0.0;
         for (var a = 0u; a < r1; a = a + 1u) {
-            let g1 = tvol_load(header.dtype, x * r1 + a);
-            let g2 = tvol_load(header.dtype, n_g1 + a + r1 * (y + header.ny * b));
-            acc = acc + g1 * g2;
+            let i0 = n_g1 + a + r1 * (y0 + header.ny * b);
+            let i1 = n_g1 + a + r1 * (y1 + header.ny * b);
+            acc = fma(u1[a], tvol_mix(header.dtype, i0, i1, ay.z), acc);
         }
         v2[b] = acc;
     }
 
     var out = 0.0;
     for (var b = 0u; b < r2; b = b + 1u) {
-        let g3 = tvol_load(header.dtype, n_g1 + n_g2 + b + r2 * (z + header.nz * channel));
-        out = out + v2[b] * g3;
+        let i0 = n_g1 + n_g2 + b + r2 * (z0 + header.nz * channel);
+        let i1 = n_g1 + n_g2 + b + r2 * (z1 + header.nz * channel);
+        out = fma(v2[b], tvol_mix(header.dtype, i0, i1, az.z), out);
     }
     return out;
 }
 
-fn tvol_reconstruct_voxel(header: TvolHeader, x: u32, y: u32, z: u32, channel: u32) -> f32 {
-    if header.method == 1u {
-        return tvol_reconstruct_tucker(header, x, y, z, channel);
+fn tvol_sample_tt4(
+    header: TvolHeader,
+    ax: vec3<f32>,
+    ay: vec3<f32>,
+    az: vec3<f32>,
+    at: vec3<f32>,
+    channel: u32,
+) -> f32 {
+    let r1 = header.r0;
+    let r2 = header.r1;
+    let r3 = header.r2;
+    let n_g1 = header.nx * r1;
+    let n_g2 = r1 * header.ny * r2;
+    let n_g3 = r2 * header.nz * r3;
+    let x0 = u32(ax.x) * r1;
+    let x1 = u32(ax.y) * r1;
+    let y0 = u32(ay.x);
+    let y1 = u32(ay.y);
+    let z0 = u32(az.x);
+    let z1 = u32(az.y);
+    let t0 = u32(at.x);
+    let t1 = u32(at.y);
+
+    var u1: array<f32, TVOL_MAX_RANK>;
+    for (var a = 0u; a < r1; a = a + 1u) {
+        u1[a] = tvol_mix(header.dtype, x0 + a, x1 + a, ax.z);
     }
-    return tvol_reconstruct_tt(header, x, y, z, channel);
+
+    var v2: array<f32, TVOL_MAX_RANK>;
+    for (var b = 0u; b < r2; b = b + 1u) {
+        var acc = 0.0;
+        for (var a = 0u; a < r1; a = a + 1u) {
+            let i0 = n_g1 + a + r1 * (y0 + header.ny * b);
+            let i1 = n_g1 + a + r1 * (y1 + header.ny * b);
+            acc = fma(u1[a], tvol_mix(header.dtype, i0, i1, ay.z), acc);
+        }
+        v2[b] = acc;
+    }
+
+    var v3: array<f32, TVOL_MAX_RANK>;
+    for (var d = 0u; d < r3; d = d + 1u) {
+        var acc = 0.0;
+        for (var b = 0u; b < r2; b = b + 1u) {
+            let i0 = n_g1 + n_g2 + b + r2 * (z0 + header.nz * d);
+            let i1 = n_g1 + n_g2 + b + r2 * (z1 + header.nz * d);
+            acc = fma(v2[b], tvol_mix(header.dtype, i0, i1, az.z), acc);
+        }
+        v3[d] = acc;
+    }
+
+    var out = 0.0;
+    for (var d = 0u; d < r3; d = d + 1u) {
+        let i0 = n_g1 + n_g2 + n_g3 + d + r3 * (t0 + header.nt * channel);
+        let i1 = n_g1 + n_g2 + n_g3 + d + r3 * (t1 + header.nt * channel);
+        out = fma(v3[d], tvol_mix(header.dtype, i0, i1, at.z), out);
+    }
+    return out;
 }
 
 fn tvol_sample_grid(header: TvolHeader, grid: vec3<f32>, channel: u32) -> f32 {
     let ax = tvol_axis_lerp(grid.x, header.nx);
     let ay = tvol_axis_lerp(grid.y, header.ny);
     let az = tvol_axis_lerp(grid.z, header.nz);
-    let x0 = u32(ax.x);
-    let x1 = u32(ax.y);
-    let y0 = u32(ay.x);
-    let y1 = u32(ay.y);
-    let z0 = u32(az.x);
-    let z1 = u32(az.y);
-
-    let c000 = tvol_reconstruct_voxel(header, x0, y0, z0, channel);
-    let c100 = tvol_reconstruct_voxel(header, x1, y0, z0, channel);
-    let c010 = tvol_reconstruct_voxel(header, x0, y1, z0, channel);
-    let c110 = tvol_reconstruct_voxel(header, x1, y1, z0, channel);
-    let c001 = tvol_reconstruct_voxel(header, x0, y0, z1, channel);
-    let c101 = tvol_reconstruct_voxel(header, x1, y0, z1, channel);
-    let c011 = tvol_reconstruct_voxel(header, x0, y1, z1, channel);
-    let c111 = tvol_reconstruct_voxel(header, x1, y1, z1, channel);
-
-    let c00 = mix(c000, c100, ax.z);
-    let c10 = mix(c010, c110, ax.z);
-    let c01 = mix(c001, c101, ax.z);
-    let c11 = mix(c011, c111, ax.z);
-    let c0 = mix(c00, c10, ay.z);
-    let c1 = mix(c01, c11, ay.z);
-    return mix(c0, c1, az.z);
+    if header.method == 1u {
+        return tvol_sample_tucker3(header, ax, ay, az, channel);
+    }
+    return tvol_sample_tt3(header, ax, ay, az, channel);
 }
 
 fn tvol_sample_world(header: TvolHeader, pos: vec3<f32>, channel: u32) -> f32 {
@@ -159,141 +352,22 @@ fn tvol_sample_world(header: TvolHeader, pos: vec3<f32>, channel: u32) -> f32 {
 // 4D (animated) volumes.
 // ---------------------------------------------------------------------------
 
-/// Tucker voxel with the temporal factor row interpolated between `t0` and `t1`.
-fn tvol_reconstruct_tucker4(
-    header: TvolHeader,
-    x: u32,
-    y: u32,
-    z: u32,
-    t0: u32,
-    t1: u32,
-    tt: f32,
-    channel: u32,
-) -> f32 {
-    let n_ux = header.nx * header.r0;
-    let n_uy = header.ny * header.r1;
-    let n_uz = header.nz * header.r2;
-    let off_ut = n_ux + n_uy + n_uz;
-    let off_g = off_ut + header.nt * header.r3;
-
-    var acc = 0.0;
-    for (var e = 0u; e < header.r3; e = e + 1u) {
-        let uta = tvol_load(header.dtype, off_ut + t0 * header.r3 + e);
-        let utb = tvol_load(header.dtype, off_ut + t1 * header.r3 + e);
-        let ut = mix(uta, utb, tt);
-        for (var d = 0u; d < header.r2; d = d + 1u) {
-            let uz = tvol_load(header.dtype, n_ux + n_uy + z * header.r2 + d);
-            for (var b = 0u; b < header.r1; b = b + 1u) {
-                let uy = tvol_load(header.dtype, n_ux + y * header.r1 + b);
-                let wyz = uy * uz * ut;
-                for (var a = 0u; a < header.r0; a = a + 1u) {
-                    let ux = tvol_load(header.dtype, x * header.r0 + a);
-                    let g_index =
-                        a + header.r0 * (b + header.r1 * (d + header.r2 * (e + header.r3 * channel)));
-                    let g = tvol_load(header.dtype, off_g + g_index);
-                    acc = acc + g * ux * wyz;
-                }
-            }
-        }
-    }
-    return acc;
-}
-
-/// TT voxel with the time slices of the last core interpolated.
-fn tvol_reconstruct_tt4(
-    header: TvolHeader,
-    x: u32,
-    y: u32,
-    z: u32,
-    t0: u32,
-    t1: u32,
-    tt: f32,
-    channel: u32,
-) -> f32 {
-    let r1 = header.r0;
-    let r2 = header.r1;
-    let r3 = header.r2;
-    let n_g1 = header.nx * r1;
-    let n_g2 = r1 * header.ny * r2;
-    let n_g3 = r2 * header.nz * r3;
-
-    var v2: array<f32, 64>;
-    for (var b = 0u; b < r2; b = b + 1u) {
-        var acc = 0.0;
-        for (var a = 0u; a < r1; a = a + 1u) {
-            let g1 = tvol_load(header.dtype, x * r1 + a);
-            let g2 = tvol_load(header.dtype, n_g1 + a + r1 * (y + header.ny * b));
-            acc = acc + g1 * g2;
-        }
-        v2[b] = acc;
-    }
-
-    var out = 0.0;
-    for (var d = 0u; d < r3; d = d + 1u) {
-        var v3 = 0.0;
-        for (var b = 0u; b < r2; b = b + 1u) {
-            let g3 = tvol_load(header.dtype, n_g1 + n_g2 + b + r2 * (z + header.nz * d));
-            v3 = v3 + v2[b] * g3;
-        }
-        let g4a = tvol_load(header.dtype, n_g1 + n_g2 + n_g3 + d + r3 * (t0 + header.nt * channel));
-        let g4b = tvol_load(header.dtype, n_g1 + n_g2 + n_g3 + d + r3 * (t1 + header.nt * channel));
-        out = out + v3 * mix(g4a, g4b, tt);
-    }
-    return out;
-}
-
-fn tvol_reconstruct_voxel4(
-    header: TvolHeader,
-    x: u32,
-    y: u32,
-    z: u32,
-    t0: u32,
-    t1: u32,
-    tt: f32,
-    channel: u32,
-) -> f32 {
-    // `nt` is the 4D discriminator: TT 4D volumes keep the temporal rank in
-    // `r2` and leave `r3` at zero, so `r3 == 0` would wrongly take the 3D path.
-    if header.nt <= 1u {
-        return tvol_reconstruct_voxel(header, x, y, z, channel);
-    }
-    if header.method == 1u {
-        return tvol_reconstruct_tucker4(header, x, y, z, t0, t1, tt, channel);
-    }
-    return tvol_reconstruct_tt4(header, x, y, z, t0, t1, tt, channel);
-}
-
 /// Quadrilinear sample in grid coordinates `(x, y, z, t)`.
 fn tvol_sample_grid4(header: TvolHeader, grid: vec4<f32>, channel: u32) -> f32 {
     let ax = tvol_axis_lerp(grid.x, header.nx);
     let ay = tvol_axis_lerp(grid.y, header.ny);
     let az = tvol_axis_lerp(grid.z, header.nz);
+    if header.nt <= 1u {
+        if header.method == 1u {
+            return tvol_sample_tucker3(header, ax, ay, az, channel);
+        }
+        return tvol_sample_tt3(header, ax, ay, az, channel);
+    }
     let at = tvol_axis_lerp(grid.w, header.nt);
-    let x0 = u32(ax.x);
-    let x1 = u32(ax.y);
-    let y0 = u32(ay.x);
-    let y1 = u32(ay.y);
-    let z0 = u32(az.x);
-    let z1 = u32(az.y);
-    let t0 = u32(at.x);
-    let t1 = u32(at.y);
-
-    let c000 = tvol_reconstruct_voxel4(header, x0, y0, z0, t0, t1, at.z, channel);
-    let c100 = tvol_reconstruct_voxel4(header, x1, y0, z0, t0, t1, at.z, channel);
-    let c010 = tvol_reconstruct_voxel4(header, x0, y1, z0, t0, t1, at.z, channel);
-    let c110 = tvol_reconstruct_voxel4(header, x1, y1, z0, t0, t1, at.z, channel);
-    let c001 = tvol_reconstruct_voxel4(header, x0, y0, z1, t0, t1, at.z, channel);
-    let c101 = tvol_reconstruct_voxel4(header, x1, y0, z1, t0, t1, at.z, channel);
-    let c011 = tvol_reconstruct_voxel4(header, x0, y1, z1, t0, t1, at.z, channel);
-    let c111 = tvol_reconstruct_voxel4(header, x1, y1, z1, t0, t1, at.z, channel);
-
-    let c00 = mix(c000, c100, ax.z);
-    let c10 = mix(c010, c110, ax.z);
-    let c01 = mix(c001, c101, ax.z);
-    let c11 = mix(c011, c111, ax.z);
-    let c0 = mix(c00, c10, ay.z);
-    let c1 = mix(c01, c11, ay.z);
-    return mix(c0, c1, az.z);
+    if header.method == 1u {
+        return tvol_sample_tucker4(header, ax, ay, az, at, channel);
+    }
+    return tvol_sample_tt4(header, ax, ay, az, at, channel);
 }
 
 /// Sample in world space at normalized time `time01` in `[0, 1]`.

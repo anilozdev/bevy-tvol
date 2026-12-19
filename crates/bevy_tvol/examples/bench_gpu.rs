@@ -863,8 +863,11 @@ fn build_scene() -> Scene {
     let cloud = cloud_density([64, 64, 64]);
     let ray_tucker3 =
         compress_tucker(&cloud, CompressTarget::Ranks([8, 8, 8])).expect("raymarch tucker 3d");
+    let ray_tt3 = compress_tt(&cloud, CompressTarget::Ranks([12, 12, 0])).expect("raymarch tt 3d");
     let ray_tucker4 =
         compress_tucker4(&smoke, CompressTarget4::Ranks([6, 6, 6, 4])).expect("raymarch tucker 4d");
+    let ray_tt4 =
+        compress_tt4(&smoke, CompressTarget4::Ranks([8, 8, 6, 0])).expect("raymarch tt 4d");
     let ray_dims3 = [64, 64, 64, 1];
 
     Scene {
@@ -907,8 +910,22 @@ fn build_scene() -> Scene {
                 is_4d: false,
             },
             RayCase {
+                name: "TT 3D",
+                volume: CompressedVolume::TensorTrain(ray_tt3),
+                dense: DenseField::from_volume(&cloud),
+                dims: ray_dims3,
+                is_4d: false,
+            },
+            RayCase {
                 name: "Tucker 4D",
                 volume: CompressedVolume::Tucker4(ray_tucker4),
+                dense: DenseField::from_volume4(&smoke),
+                dims: dims4,
+                is_4d: true,
+            },
+            RayCase {
+                name: "TT 4D",
+                volume: CompressedVolume::TensorTrain4(ray_tt4),
                 dense: DenseField::from_volume4(&smoke),
                 dims: dims4,
                 is_4d: true,
@@ -1127,7 +1144,7 @@ fn print_num_table(rows: &[NumRow]) {
 
 fn print_ray_table(rows: &[RayRow], width: u32, height: u32) {
     println!();
-    println!("Volumetric raymarch {width}x{height} (one dispatch = one frame, f16 .tvol payload)");
+    println!("Volumetric raymarch {width}x{height} (one dispatch = one frame)");
     println!(
         "{:<12} {:>6} {:>10} {:>11} {:>10} {:>11} {:>10} {:>9}",
         "case", "steps", "pixels", "tvol ms", "tvol FPS", "dense ms", "dense FPS", "slowdown"
@@ -1311,8 +1328,14 @@ fn run_dense(ctx: &DenseCtx<'_>, format: wgpu::TextureFormat) -> Option<DenseRes
 // Raymarch benchmark
 // ---------------------------------------------------------------------------
 
-fn run_raymarch(gpu: &Gpu, pipes: &Pipelines, case: &RayCase, opts: &Options) -> RayRow {
-    let (header, words, _) = gpu_payload(&case.volume, StorageDtype::F16);
+fn run_raymarch(
+    gpu: &Gpu,
+    pipes: &Pipelines,
+    case: &RayCase,
+    dtype: StorageDtype,
+    opts: &Options,
+) -> RayRow {
+    let (header, words, _) = gpu_payload(&case.volume, dtype);
     let header_buf = gpu.uniform("tvol_header", bytemuck::bytes_of(&header));
     let data_buf = gpu.buffer_init(
         "tvol_data",
@@ -1365,7 +1388,7 @@ fn run_raymarch(gpu: &Gpu, pipes: &Pipelines, case: &RayCase, opts: &Options) ->
         &tvol_bg,
         workgroups,
         RAYMARCH_TVOL_ITERS,
-        1,
+        3,
     )
     .ms();
     let _ = dispatch_timed(gpu, &pipes.raymarch_dense, &dense_bg, workgroups, 1);
@@ -1380,7 +1403,7 @@ fn run_raymarch(gpu: &Gpu, pipes: &Pipelines, case: &RayCase, opts: &Options) ->
     .ms();
 
     RayRow {
-        case: case.name.to_string(),
+        case: format!("{} {}", case.name, dtype_label(dtype)),
         steps: opts.steps,
         pixels,
         tvol_ms,
@@ -1436,7 +1459,11 @@ fn main() {
     let ray_rows: Vec<RayRow> = scene
         .ray_cases
         .iter()
-        .map(|case| run_raymarch(&gpu, &pipes, case, &opts))
+        .flat_map(|case| {
+            [StorageDtype::F32, StorageDtype::F16]
+                .into_iter()
+                .map(|dtype| run_raymarch(&gpu, &pipes, case, dtype, &opts))
+        })
         .collect();
     print_ray_table(&ray_rows, opts.width, opts.height);
 }

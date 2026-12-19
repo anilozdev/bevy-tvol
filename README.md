@@ -4,7 +4,7 @@ Tucker (HOSVD) and Tensor-Train (TT-SVD) compression for 3D and 4D (animated) vo
 
 ## What this is
 
-`bevy-tvol` compresses smooth volumetric fields — signed distance fields, volumetric cloud/fog density, multi-channel irradiance-like probe grids, and animated 4D smoke — into a compact factorized representation. At runtime the Bevy plugin uploads only the compressed cores and factors. Shaders reconstruct samples with tri- or quadrilinear interpolation directly from those buffers. A dense 3D/4D texture is never expanded in VRAM.
+`bevy-tvol` compresses smooth volumetric fields — signed distance fields, volumetric cloud/fog density, multi-channel irradiance-like probe grids, and animated 4D smoke — into a compact factorized representation. At runtime the Bevy plugin uploads only the compressed cores and factors. Shaders interpolate the adjacent factor rows per axis and contract once, which is mathematically identical to trilinear/quadrilinear interpolation of the reconstructed volume. A dense 3D/4D texture is never expanded in VRAM.
 
 The workspace has three crates:
 
@@ -93,12 +93,12 @@ tvol bench [--dims <n>] [--frames <n>] [--exact]
 2. **Tucker / HOSVD** computes a truncated SVD of each unfolding, keeps factor matrices `Ux, Uy, Uz` (and `Ut` for 4D), and contracts the volume into a small core `G`.
 3. **TT-SVD** factors the same grid into three cores (four for 4D) with ranks `(r1, r2)` (or `(r1, r2, r3)`).
 4. Rank can be set explicitly or chosen from a relative singular-energy tolerance.
-5. Sampling reconstructs the neighboring voxels from the compressed factors, then applies trilinear (or quadrilinear) interpolation. The dense grid is not rebuilt.
+5. Sampling interpolates the two adjacent factor rows (Tucker) or core slices (TT) along each axis first, then contracts once. This is exact because reconstruction is multilinear in every factor: one contraction instead of eight corner reconstructions. The dense grid is not rebuilt.
 6. `bevy_tvol` serializes the result as `.tvol`, loads it as `TvolAsset`, and prepares `GpuTvol` storage buffers in the render world.
 
 **Fast path.** The default SVD is a randomized range finder (Halko–Martinsson–Tropp): a seeded Gaussian sketch of width `rank + oversample`, power iterations with reorthogonalization, and a small SVD of the projected matrix. Cost scales with the target rank instead of the full mode size, so a `256 x 65536` unfolding no longer needs a full `256 x 256` eigenproblem and a `256 x 65536` `Vt`. The exact deterministic Gram + Jacobi SVD remains available (`compress_tucker_exact`, `SvdPlan::Exact`, `tvol compress --exact`). With the default `parallel` feature the sketch products and core contractions run on the Rayon thread pool. Both paths are deterministic: the sketch is seeded.
 
-**4D volumes.** A 4D volume `(x, y, z, t)` gets a fourth Tucker factor `Ut` (or a fourth TT core). Time is interpolated in factor space — the `Ut` row or last TT core row is linearly blended before the spatial contraction — which is mathematically identical to interpolating reconstructed voxels, at a fraction of the cost. The WGSL sampler exposes `tvol_sample_grid4` / `tvol_sample_world4`.
+**4D volumes.** A 4D volume `(x, y, z, t)` gets a fourth Tucker factor `Ut` (or a fourth TT core). All four axes are interpolated in factor space before the single contraction, which is mathematically identical to interpolating reconstructed voxels, at a fraction of the cost. The WGSL sampler exposes `tvol_sample_grid4` / `tvol_sample_world4`.
 
 ## `.tvol` format (version 2)
 
@@ -220,20 +220,21 @@ cargo run --release -p bevy_tvol --example bench_gpu
 - GPU: **AMD Radeon RX 9070 XT** (`DiscreteGpu`), backend **Vulkan**, driver `AMD proprietary driver 26.12.1 (LLPC)`, `wgpu 30.0.2`, timestamp queries enabled (10 ns period).
 - CPU: AMD Ryzen 9 9950X, 64 GB RAM, `rustc 1.99.1`, release profile.
 - 1,048,576 random point samples per dispatch, median of three batches of 12 dispatches. The dense baseline is a hardware-filtered `Texture3D` (`R16Float` / `R32Float`); the 4D baseline stacks time slices along z and blends two filtered fetches.
+- Raymarch: 1920x1080, 16 steps, one dispatch = one frame, median of three batches (2 dispatches for `.tvol`, 10 for the dense baseline). Both `f32` and `f16` `.tvol` payloads are measured for Tucker and TT, 3D and 4D.
 - Numerical check: 16,384 samples are read back from the GPU and compared with CPU `tvol-core` sampling of the *same* serialized payload, so `f16` quantization is identical on both sides.
 
 ### Point sampling, 1,048,576 samples per dispatch
 
 | Case | `.tvol` VRAM | dense f16 VRAM | dense f32 VRAM | VRAM ratio f16 / f32 | `.tvol` ms | dense f16 ms | dense f32 ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Tucker 3D f32 | 25,424 B | 4,194,304 B | 8,388,608 B | 165.0x / 329.9x | 18.805 | 0.044 | 0.052 |
-| Tucker 3D f16 | 12,752 B | 4,194,304 B | 8,388,608 B | 328.9x / 657.8x | 27.691 | 0.044 | 0.052 |
-| TT 3D f32 | 147,536 B | 4,194,304 B | 8,388,608 B | 28.4x / 56.9x | 21.676 | 0.044 | 0.052 |
-| TT 3D f16 | 73,808 B | 4,194,304 B | 8,388,608 B | 56.8x / 113.7x | 10.882 | 0.044 | 0.052 |
-| Tucker 4D f32 | 18,896 B | 8,388,608 B | 16,777,216 B | 443.9x / 887.9x | 30.009 | 0.081 | 0.262 |
-| Tucker 4D f16 | 9,488 B | 8,388,608 B | 16,777,216 B | 884.1x / 1768.3x | 49.991 | 0.081 | 0.260 |
-| TT 4D f32 | 49,232 B | 8,388,608 B | 16,777,216 B | 170.4x / 340.8x | 3.957 | 0.081 | 0.274 |
-| TT 4D f16 | 24,656 B | 8,388,608 B | 16,777,216 B | 340.2x / 680.5x | 3.292 | 0.082 | 0.275 |
+| Tucker 3D f32 | 25,424 B | 4,194,304 B | 8,388,608 B | 165.0x / 329.9x | 3.242 | 0.037 | 0.046 |
+| Tucker 3D f16 | 12,752 B | 4,194,304 B | 8,388,608 B | 328.9x / 657.8x | 2.384 | 0.040 | 0.051 |
+| TT 3D f32 | 147,536 B | 4,194,304 B | 8,388,608 B | 28.4x / 56.9x | 4.320 | 0.037 | 0.047 |
+| TT 3D f16 | 73,808 B | 4,194,304 B | 8,388,608 B | 56.8x / 113.7x | 2.170 | 0.038 | 0.053 |
+| Tucker 4D f32 | 18,896 B | 8,388,608 B | 16,777,216 B | 443.9x / 887.9x | 5.216 | 0.069 | 0.286 |
+| Tucker 4D f16 | 9,488 B | 8,388,608 B | 16,777,216 B | 884.1x / 1768.3x | 3.905 | 0.071 | 0.282 |
+| TT 4D f32 | 49,232 B | 8,388,608 B | 16,777,216 B | 170.4x / 340.8x | 1.429 | 0.071 | 0.295 |
+| TT 4D f16 | 24,656 B | 8,388,608 B | 16,777,216 B | 340.2x / 680.5x | 1.498 | 0.072 | 0.303 |
 
 `.tvol` VRAM includes the 80-byte uniform header plus the packed payload; the dense column is the full hardware-filtered texture.
 
@@ -241,27 +242,59 @@ cargo run --release -p bevy_tvol --example bench_gpu
 
 | Case | `.tvol` RMSE | `.tvol` max abs |
 | --- | ---: | ---: |
-| Tucker 3D f32 / f16 | 3.139e-8 / 2.949e-8 | 1.788e-7 / 1.788e-7 |
-| TT 3D f32 / f16 | 2.341e-8 / 2.119e-8 | 1.192e-7 / 1.192e-7 |
-| Tucker 4D f32 / f16 | 1.628e-8 / 1.474e-8 | 1.788e-7 / 1.192e-7 |
-| TT 4D f32 / f16 | 9.252e-9 / 8.349e-9 | 5.960e-8 / 5.960e-8 |
+| Tucker 3D f32 / f16 | 3.040e-7 / 3.032e-7 | 1.967e-6 / 1.967e-6 |
+| TT 3D f32 / f16 | 8.996e-8 / 8.871e-8 | 5.364e-7 / 4.768e-7 |
+| Tucker 4D f32 / f16 | 1.410e-7 / 1.366e-7 | 2.205e-6 / 1.967e-6 |
+| TT 4D f32 / f16 | 2.906e-8 / 2.876e-8 | 3.576e-7 / 2.384e-7 |
 
-The WGSL sampler matches the CPU math to under 3.2e-8 RMSE on every variant. For reference, the dense texture readback differs from CPU trilinear by 6.5e-5 RMSE (`R16Float`) and 1.7e-5 (`R32Float`) on 3D, 2.5e-5 / 1.9e-5 on 4D: that is the texture units' subtexel precision plus `f16` storage, not a shader bug.
+The WGSL sampler matches the CPU math to under 3.1e-7 RMSE on every one of the 8 variants (well below the 1e-6 target). The CPU side is still the original 8-corner reconstruction + trilinear blend, so this verifies the factor-space sampler is mathematically equivalent, not just self-consistent. For reference, the dense texture readback differs from CPU trilinear by 6.5e-5 RMSE (`R16Float`) and 1.7e-5 (`R32Float`) on 3D, 2.5e-5 / 1.9e-5 on 4D: that is the texture units' subtexel precision plus `f16` storage, not a shader bug.
 
-### 1920x1080 raymarch, 16 steps, `f16` payload
+### 1920x1080 raymarch, 16 steps
 
 | Case | `.tvol` ms/frame | `.tvol` FPS | dense f16 ms/frame | dense FPS | `.tvol` slowdown |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Tucker 3D | 258.262 | 3.9 | 0.096 | 10,408 | 2688x |
-| Tucker 4D | 447.999 | 2.2 | 0.177 | 5,651 | 2532x |
+| Tucker 3D f32 | 41.560 | 24.1 | 0.112 | 8,938 | 371x |
+| Tucker 3D f16 | 40.703 | 24.6 | 0.103 | 9,703 | 395x |
+| TT 3D f32 | 21.491 | 46.5 | 0.101 | 9,922 | 213x |
+| TT 3D f16 | 25.708 | 38.9 | 0.116 | 8,634 | 222x |
+| Tucker 4D f32 | 58.283 | 17.2 | 0.193 | 5,189 | 302x |
+| Tucker 4D f16 | 58.390 | 17.1 | 0.188 | 5,319 | 311x |
+| TT 4D f32 | 33.202 | 30.1 | 0.202 | 4,960 | 165x |
+| TT 4D f16 | 34.227 | 29.2 | 0.204 | 4,911 | 168x |
+
+### v0.3 -> v0.4 speedup
+
+Same machine, same bench, the v0.3 shader re-measured in the same session against the v0.4 shader. The v0.3 raymarch table covered only Tucker; TT raymarch was measured now on the old shader. Run-to-run variance on this machine is roughly 10-15%.
+
+| Point sample, 1M | v0.3 ms | v0.4 ms | Speedup |
+| --- | ---: | ---: | ---: |
+| Tucker 3D f32 | 22.075 | 3.242 | 6.8x |
+| Tucker 3D f16 | 29.675 | 2.384 | 12.4x |
+| TT 3D f32 | 23.205 | 4.320 | 5.4x |
+| TT 3D f16 | 12.507 | 2.170 | 5.8x |
+| Tucker 4D f32 | 31.962 | 5.216 | 6.1x |
+| Tucker 4D f16 | 51.926 | 3.905 | 13.3x |
+| TT 4D f32 | 5.053 | 1.429 | 3.5x |
+| TT 4D f16 | 4.752 | 1.498 | 3.2x |
+
+| 1080p raymarch, 16 steps | v0.3 ms | v0.4 ms | Speedup |
+| --- | ---: | ---: | ---: |
+| Tucker 3D f32 | 155.246 | 41.560 | 3.7x |
+| Tucker 3D f16 | 262.143 | 40.703 | 6.4x |
+| TT 3D f32 | 65.628 | 21.491 | 3.1x |
+| TT 3D f16 | 91.552 | 25.708 | 3.6x |
+| Tucker 4D f32 | 272.961 | 58.283 | 4.7x |
+| Tucker 4D f16 | 454.050 | 58.390 | 7.8x |
+| TT 4D f32 | 51.536 | 33.202 | 1.6x |
+| TT 4D f16 | 69.516 | 34.227 | 2.0x |
 
 ### What the GPU numbers actually say
 
 - **VRAM is the win.** `.tvol` is 28x to 1768x smaller than the dense filtered texture, and it scales with rank rather than resolution. The dense texture grows cubically (16.8 MB for 64³ x 16, 67 MB for 256³), while the compressed payload grows with the factor sizes.
-- **Latency is the tradeoff.** Hardware-filtered `Texture3D` fetches beat factor reconstruction by roughly 40x (TT 4D f16) to 630x (Tucker 3D f16) for random point sampling, and by 2532-2688x in the coherent 1080p raymarch (the dense fetch is cache-friendly there, and the raymarch volume uses lower ranks). The sampler does 8 corner reconstructions of `r0*r1*r2` (`r0*r1*r2*r3` for 4D) multiply-adds each plus interpolation; texture units do trilinear in fixed-function silicon.
-- **`f16` is a memory win, not reliably a speed win.** Halving the payload helped TT (TT 3D 21.7 -> 10.9 ms, TT 4D 4.0 -> 3.3 ms), but `unpack2x16float` made Tucker slower (18.8 -> 27.7 ms for 3D, 30.0 -> 50.0 ms for 4D). That is consistent with TT being load-bound while Tucker is dominated by the core contraction arithmetic, though this run does not profile the kernels. Use `f16` to save VRAM, not to guarantee speed.
-- **The GPU check is not a syntax check.** Comparing readbacks against CPU sampling caught a real WGSL bug: the 4D path detected "static" with `r3 == 0`, but TT 4D keeps its temporal rank in `r2`, so TT 4D silently sampled as 3D (0.175 RMSE, max error 0.74). It now keys on `nt <= 1`; TT 4D is 9.3e-9 RMSE after the fix.
-- **Backend matters.** DX12 on the same GPU and driver was much slower for the Tucker `.tvol` path (Tucker 3D f32 45.9 ms vs 18.8 ms on Vulkan; 1080p raymarch 843 ms vs 258 ms), while TT 3D f32 was faster on DX12 (13.9 ms vs 21.7 ms). The table above is Vulkan.
+- **Latency is the tradeoff.** Hardware-filtered `Texture3D` fetches still beat factor reconstruction by roughly 20x (TT 4D f32) to 117x (TT 3D f32) for random point sampling, and by 165x to 395x in the coherent 1080p raymarch (the dense fetch is cache-friendly there, and the raymarch volumes use lower ranks). The sampler now does one contraction of `r0*r1*r2` (`r0*r1*r2*r3` for 4D) multiply-adds plus the per-axis factor blends; texture units do trilinear in fixed-function silicon.
+- **Factor-space interpolation is exact, not an approximation.** Reconstruction is multilinear in each factor row or core slice, so interpolating factors first and contracting once equals interpolating 8 reconstructed corners. The GPU-vs-CPU check above proves it against the untouched 8-corner CPU reference on all 8 variants.
+- **`f16` is now a speed win on most variants.** Pairing packed `f16` core loads (`unpack2x16float` on one word gives two consecutive values) plus the halved payload made Tucker `f16` faster than `f32` (3D 2.384 vs 3.242 ms, 4D 3.905 vs 5.216 ms) and TT 3D faster (2.170 vs 4.320 ms). TT 4D is the exception: 1.498 ms `f16` vs 1.429 ms `f32`, a wash within noise. In the raymarch TT is slightly slower on `f16` (coherent access is not load-bound the same way). Use `f16` to save VRAM, and expect it to help rather than hurt speed.
+- **Backend matters.** In v0.3, DX12 on the same GPU and driver was much slower for the Tucker `.tvol` path (Tucker 3D f32 45.9 ms vs 18.8 ms on Vulkan; 1080p raymarch 843 ms vs 258 ms), while TT 3D f32 was faster on DX12 (13.9 ms vs 21.7 ms). The tables above are Vulkan; v0.4 was not re-measured on DX12.
 - The raymarch workload is fixed at 16 steps; slowdown scales roughly linearly with step count. It is a dispatch-only figure, not a full Bevy frame.
 
 ## Honest limits
@@ -270,10 +303,10 @@ The WGSL sampler matches the CPU math to under 3.2e-8 RMSE on every variant. For
 - HOSVD / TT-SVD are offline, CPU-side decompositions. Randomized SVD makes them fast, but the exact path is still `O(n^4)`-ish in the unfolding products: 256³ Tucker exact took 31077.636 ms in the recorded run.
 - The randomized path is approximate. It matched the exact path closely on every recorded case, but it is not guaranteed to.
 - CPU Tucker sampling reconstructs eight corners from the core. That is more expensive than a hardware filtered 3D texture fetch. TT sampling was faster in these measurements because evaluation is a short chain of small contractions.
-- 4D sampling reconstructs eight spatial corners; temporal interpolation is done in factor space. It is not free: expect roughly one extra contraction per sample.
-- The WGSL TT path currently assumes ranks `<= 64` because intermediate vectors live in fixed-size function arrays.
+- 4D sampling interpolates all four axes in factor space before the contraction. It is not free: the temporal mode adds one more factor blend and a fourth contraction stage.
+- The WGSL sampler caps factor ranks at 64 (`TVOL_MAX_RANK`): interpolated factor rows and TT intermediate vectors live in fixed-size function arrays.
 - `f16` storage halves payload size and adds quantization error on top of the low-rank approximation.
-- Reconstructing a sample from factors is 2-3 orders of magnitude slower than a hardware-filtered dense texture fetch on the same GPU (see the GPU summary). `.tvol` trades sampling latency for VRAM; it is not a faster sampler.
+- Reconstructing a sample from factors is still roughly 20x-400x slower than a hardware-filtered dense texture fetch on the same GPU (see the GPU summary). `.tvol` trades sampling latency for VRAM; it is not a faster sampler.
 - Gram-matrix SVD is accurate enough for these graphics fields and is not a general-purpose LAPACK replacement.
 - The Bevy examples (`volumetric_sdf`, `animated_smoke_4d`) are compile-checked. The headless `bench_gpu` example does run the sampler on the GPU and verifies it against the CPU, but a full interactive Bevy session was not part of the recorded tables.
 
