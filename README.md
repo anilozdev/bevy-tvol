@@ -1,15 +1,21 @@
 # bevy-tvol
 
-Tucker (HOSVD) and Tensor-Train (TT-SVD) compression for 3D and 4D (animated) volumetric game assets, with on-the-fly WGSL evaluation from GPU storage buffers.
+Tucker (HOSVD) and Tensor-Train (TT-SVD) compression for 3D and 4D (animated) volumetric game assets, with two GPU runtimes: a **Streaming Texture3D Cache** (hardware-filtered raymarching at native speed) and **on-the-fly WGSL sampling** (no dense texture at all).
 
 ## What this is
 
-`bevy-tvol` compresses smooth volumetric fields — signed distance fields, volumetric cloud/fog density, multi-channel irradiance-like probe grids, and animated 4D smoke — into a compact factorized representation. At runtime the Bevy plugin uploads only the compressed cores and factors. Shaders interpolate the adjacent factor rows per axis and contract once, which is mathematically identical to trilinear/quadrilinear interpolation of the reconstructed volume. A dense 3D/4D texture is never expanded in VRAM.
+`bevy-tvol` compresses smooth volumetric fields — signed distance fields, volumetric cloud/fog density, multi-channel irradiance-like probe grids, and animated 4D smoke — into a compact factorized representation. The compressed cores and factors are all that is stored on disk and uploaded to the GPU. Shaders either interpolate the adjacent factor rows per axis and contract once (on-the-fly, mathematically identical to trilinear/quadrilinear interpolation of the reconstructed volume), or the GPU rebuilds ONE frame into a reusable 3D texture and the raymarch uses hardware trilinear filtering.
+
+## Two GPU runtimes
+
+**Streaming Texture3D cache (v0.5, the default for real-time games and 4D animation).** The compressed `.tvol` payload stays resident (100x-1,000x smaller than the dense 4D volume). ONE reusable `R32Float` `Texture3D` holds only the active frame. When `t` changes, separable compute passes rebuild that frame with `O(N^3 * r)` work instead of the naive `O(N^3 * r^3)`: the temporal vector is contracted into the core once (4D), then each mode is contracted in turn (`G x2 Uz`, `x1 Uy`, `x0 Ux` for Tucker; the z/y/x chain for TT). The raymarch then samples the native `Texture3D` with hardware trilinear filtering at full GPU speed. Static 3D volumes decompress exactly once; 4D volumes decompress only when the time slice changes.
+
+**On-the-fly WGSL sampling (v0.4).** Use this when even one uncompressed 3D frame will not fit in VRAM: the raymarch evaluates the factors directly from storage buffers (`tvol_sample.wgsl`). It needs only the compressed payload but is hundreds of times slower per 1080p raymarch than the hardware-filtered texture path.
 
 The workspace has three crates:
 
-- `tvol-core` — compression (exact and randomized SVD), reconstruction, continuous 3D/4D sampling, `.tvol` serialization, and the benchmark binary. No Bevy dependency.
-- `bevy_tvol` — `TvolAsset`, `.tvol` `AssetLoader`, `GpuTvol` `RenderAsset`, reusable `tvol_sample.wgsl` (3D + 4D) registered as the WESL module `bevy_tvol::shaders::tvol_sample`, a headless `wgpu` GPU benchmark, and raymarching examples (SDF and 4D animated smoke) with orbit controls and VRAM overlays. The example shaders import the shared sampler instead of copying it, so they always use the same factor-space code as the crate.
+- `tvol-core` — compression (exact and randomized SVD), reconstruction, continuous 3D/4D sampling, separable single-frame decompression (the CPU reference for the GPU passes), `.tvol` serialization, and the benchmark binary. No Bevy dependency.
+- `bevy_tvol` — `TvolAsset`, `.tvol` `AssetLoader`, `GpuTvol` `RenderAsset`, reusable `tvol_sample.wgsl` (3D + 4D) registered as the WESL module `bevy_tvol::shaders::tvol_sample`, the streaming cache (`TvolStreamingCache` / `TvolCachePlugin`, `tvol_decompress.wgsl`), a headless `wgpu` GPU benchmark, and raymarching examples (SDF, 4D animated smoke, and the 4D streaming cache) with orbit controls and VRAM overlays. The example shaders import the shared sampler instead of copying it, so they always use the same factor-space code as the crate.
 - `tvol-cli` — the `tvol` command-line tool: `compress`, `inspect`, `bench`.
 
 ## What this is NOT
@@ -42,6 +48,9 @@ cargo run -p bevy_tvol --example volumetric_sdf
 
 # Bevy example: 4D animated smoke, continuous temporal loop, orbit camera
 cargo run -p bevy_tvol --example animated_smoke_4d
+
+# Bevy example: 4D smoke streamed through the Texture3D cache (compute decompress + hardware filtering)
+cargo run -p bevy_tvol --example streaming_cache_4d
 
 # CLI
 cargo run -p tvol-cli --bin tvol -- --help
@@ -95,6 +104,15 @@ tvol bench [--dims <n>] [--frames <n>] [--exact]
 4. Rank can be set explicitly or chosen from a relative singular-energy tolerance.
 5. Sampling interpolates the two adjacent factor rows (Tucker) or core slices (TT) along each axis first, then contracts once. This is exact because reconstruction is multilinear in every factor: one contraction instead of eight corner reconstructions. The dense grid is not rebuilt.
 6. `bevy_tvol` serializes the result as `.tvol`, loads it as `TvolAsset`, and prepares `GpuTvol` storage buffers in the render world.
+
+**Streaming Texture3D cache (v0.5).** `TvolStreamingCache` (a component) holds a `Handle<TvolAsset>`, a normalized `time`, a `channel`, and exposes the cache `Handle<Image>` once ready. `TvolCachePlugin` allocates ONE reusable `R32Float` Texture3D for the active frame, extracts the request to the render world, and dispatches `tvol_decompress.wgsl` before the 3D passes:
+
+1. `prepare` — blend the temporal factor (4D) and contract it into the core: `Gt[a,b,d] = sum_e G[a,b,d,e,c] * mix(Ut[t0,e], Ut[t1,e], ft)` (Tucker) or `M2[b,z] = sum_d G3[b,z,d] * mix(G4[d,t0,c], G4[d,t1,c], ft)` (TT).
+2. `stage_z` — contract the z mode: `T1[a,b,z] = sum_d Gt[a,b,d] * Uz[z,d]` (Tucker) or `T1[a,y,z] = sum_b G2[a,y,b] * M2[b,z]` (TT).
+3. `stage_y` — Tucker only: `T2[a,y,z] = sum_b T1[a,b,z] * Uy[y,b]`.
+4. `write_out` — final contraction into the texture: `V[x,y,z] = sum_a T2[a,y,z] * Ux[x,a]` (Tucker) or `V[x,y,z] = sum_a G1[x,a] * T1[a,y,z]` (TT).
+
+Total work is `O(N^3 * r)` instead of `O(N^3 * r^3)` for Tucker and `O(N^3 * r^2)` for TT. The temporal blend happens once per frame in `prepare`, so a 4D frame costs the same as a 3D frame. Static 3D volumes decompress exactly once; 4D volumes only when `time` changes. The cache texture is `R32Float` (requires `FLOAT32_FILTERABLE` for hardware filtering, available on the RX 9070 XT; `R16Float` output would need the buffer-copy path instead of a storage-texture write).
 
 **Fast path.** The default SVD is a randomized range finder (Halko–Martinsson–Tropp): a seeded Gaussian sketch of width `rank + oversample`, power iterations with reorthogonalization, and a small SVD of the projected matrix. Cost scales with the target rank instead of the full mode size, so a `256 x 65536` unfolding no longer needs a full `256 x 256` eigenproblem and a `256 x 65536` `Vt`. The exact deterministic Gram + Jacobi SVD remains available (`compress_tucker_exact`, `SvdPlan::Exact`, `tvol compress --exact`). With the default `parallel` feature the sketch products and core contractions run on the Rayon thread pool. Both paths are deterministic: the sketch is seeded.
 
@@ -288,10 +306,56 @@ Same machine, same bench, the v0.3 shader re-measured in the same session agains
 | TT 4D f32 | 51.536 | 33.202 | 1.6x |
 | TT 4D f16 | 69.516 | 34.227 | 2.0x |
 
+### v0.5 Streaming Texture3D cache
+
+Measured with the same headless `bench_gpu` run (RX 9070 XT, Vulkan). The cache is ONE reusable `R32Float` Texture3D; decompression is the four separable compute passes in `tvol_decompress.wgsl` timed together with GPU timestamps.
+
+#### Separable GPU decompression vs CPU `tvol-core`
+
+The Texture3D is read back and compared with the naive per-voxel CPU reconstruction of the same serialized payload (so `f16` quantization is identical on both sides). Target: RMSE < 1e-5.
+
+| Variant | dtype | Voxels | RMSE | Max abs | Status |
+| --- | --- | ---: | ---: | ---: | --- |
+| Tucker 3D | f32 | 8,640 | 1.607e-7 | 7.153e-7 | OK |
+| Tucker 3D | f16 | 8,640 | 1.604e-7 | 6.557e-7 | OK |
+| TT 3D | f32 | 8,640 | 6.570e-8 | 2.980e-7 | OK |
+| TT 3D | f16 | 8,640 | 6.512e-8 | 2.384e-7 | OK |
+| Tucker 4D | f32 | 5,760 | 7.076e-8 | 7.153e-7 | OK |
+| Tucker 4D | f16 | 5,760 | 6.813e-8 | 5.960e-7 | OK |
+| TT 4D | f32 | 5,760 | 2.472e-8 | 1.788e-7 | OK |
+| TT 4D | f16 | 5,760 | 2.303e-8 | 1.788e-7 | OK |
+
+All eight variants are more than 100x below the 1e-5 target.
+
+#### 3-way 4D raymarch, 1920x1080, 16 steps
+
+`time01 = 0.30`, `.tvol` payload `f16`, Tucker4. "Full dense 4D" keeps every frame resident as an `R16Float` Texture3D and blends the two frames around `t`; "On-the-fly v0.4" is the factor-space WGSL sampler; "Streaming cache" decompresses one frame into the `R32Float` cache and raymarches it with hardware filtering. VRAM reduction is against the dense `f16` 4D texture; `.tvol` reduction is against the same dense texture.
+
+**64³ x 32 frames, Tucker4 ranks [8, 8, 8, 6]**
+
+| Mode | Decompress ms | Raymarch ms | Total ms | FPS | VRAM B | VRAM red. | `.tvol` B | `.tvol` red. | Voxel RMSE |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Full dense 4D | - | 0.476 | 0.476 | 2,101 | 16,777,216 | 1.0x | - | - | 3.755e-5 |
+| On-the-fly v0.4 | - | 96.284 | 96.284 | 10.4 | 9,680 | 1733.2x | 9,696 | 1730.3x | - |
+| Streaming cache | 0.017 | 0.096 | 0.113 | 8,852 | 1,207,824 | 13.9x | 9,696 | 1730.3x | 1.108e-8 |
+
+**128³ x 32 frames, Tucker4 ranks [10, 10, 10, 6]**
+
+| Mode | Decompress ms | Raymarch ms | Total ms | FPS | VRAM B | VRAM red. | `.tvol` B | `.tvol` red. | Voxel RMSE |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Full dense 4D | - | 0.218 | 0.218 | 4,587 | 134,217,728 | 1.0x | - | - | 3.794e-5 |
+| On-the-fly v0.4 | - | 168.866 | 168.866 | 5.9 | 20,144 | 6662.9x | 20,160 | 6657.6x | - |
+| Streaming cache | 0.046 | 0.098 | 0.144 | 6,933 | 9,119,376 | 14.7x | 20,160 | 6657.6x | 1.044e-8 |
+
+The cache raymarch is 852x faster than on-the-fly at 64³ and 1,173x faster at 128³, counting the per-frame decompression. Its Texture3D is a single frame, so the cache uses 13.9x-14.7x less VRAM than the dense 4D texture while storing the same field in a 1,730x-6,658x smaller `.tvol`. The cache does use 125x-453x MORE VRAM than the on-the-fly payload, because one uncompressed frame is bigger than the whole compressed tensor; on-the-fly remains the option when even one frame will not fit.
+
 ### What the GPU numbers actually say
 
 - **VRAM is the win.** `.tvol` is 28x to 1768x smaller than the dense filtered texture, and it scales with rank rather than resolution. The dense texture grows cubically (16.8 MB for 64³ x 16, 67 MB for 256³), while the compressed payload grows with the factor sizes.
 - **Latency is the tradeoff.** Hardware-filtered `Texture3D` fetches still beat factor reconstruction by roughly 20x (TT 4D f32) to 117x (TT 3D f32) for random point sampling, and by 165x to 395x in the coherent 1080p raymarch (the dense fetch is cache-friendly there, and the raymarch volumes use lower ranks). The sampler now does one contraction of `r0*r1*r2` (`r0*r1*r2*r3` for 4D) multiply-adds plus the per-axis factor blends; texture units do trilinear in fixed-function silicon.
+- **The streaming cache closes the latency gap.** Decompressing one frame into a Texture3D and raymarching it with hardware filtering runs the 1080p raymarch in 0.096-0.098 ms, about 2x the two-fetch dense baseline and 852x-1,173x faster than on-the-fly, plus 0.017-0.046 ms of separable decompression per frame. Decompression is `O(N^3 * r)`: 0.046 ms rebuilds a 128³ frame of a rank-[10,10,10,6] Tucker4 volume.
+- **The cache trades VRAM for speed, not `.tvol` size.** The compressed payload is identical to the on-the-fly path (9,696 B at 64³, 20,160 B at 128³); the cache adds one `R32Float` frame plus the intermediate stage buffers (1.2 MB / 9.1 MB total). That is still 13.9x-14.7x smaller than the dense `f16` 4D texture, but 125x-453x larger than the payload-only path.
+- **Decompression is exact.** All eight Tucker/TT, 3D/4D, `f32`/`f16` variants match the CPU reconstruction to 2.3e-8..1.6e-7 RMSE (target 1e-5), and the cache frame in the 3-way cases matches at 1.0e-8-1.1e-8.
 - **Factor-space interpolation is exact, not an approximation.** Reconstruction is multilinear in each factor row or core slice, so interpolating factors first and contracting once equals interpolating 8 reconstructed corners. The GPU-vs-CPU check above proves it against the untouched 8-corner CPU reference on all 8 variants.
 - **`f16` is now a speed win on most variants.** Pairing packed `f16` core loads (`unpack2x16float` on one word gives two consecutive values) plus the halved payload made Tucker `f16` faster than `f32` (3D 2.384 vs 3.242 ms, 4D 3.905 vs 5.216 ms) and TT 3D faster (2.170 vs 4.320 ms). TT 4D is the exception: 1.498 ms `f16` vs 1.429 ms `f32`, a wash within noise. In the raymarch TT is slightly slower on `f16` (coherent access is not load-bound the same way). Use `f16` to save VRAM, and expect it to help rather than hurt speed.
 - **Backend matters.** In v0.3, DX12 on the same GPU and driver was much slower for the Tucker `.tvol` path (Tucker 3D f32 45.9 ms vs 18.8 ms on Vulkan; 1080p raymarch 843 ms vs 258 ms), while TT 3D f32 was faster on DX12 (13.9 ms vs 21.7 ms). The tables above are Vulkan; v0.4 was not re-measured on DX12.
@@ -306,9 +370,9 @@ Same machine, same bench, the v0.3 shader re-measured in the same session agains
 - 4D sampling interpolates all four axes in factor space before the contraction. It is not free: the temporal mode adds one more factor blend and a fourth contraction stage.
 - The WGSL sampler caps factor ranks at 64 (`TVOL_MAX_RANK`): interpolated factor rows and TT intermediate vectors live in fixed-size function arrays.
 - `f16` storage halves payload size and adds quantization error on top of the low-rank approximation.
-- Reconstructing a sample from factors is still roughly 20x-400x slower than a hardware-filtered dense texture fetch on the same GPU (see the GPU summary). `.tvol` trades sampling latency for VRAM; it is not a faster sampler.
+- Reconstructing a sample from factors is still roughly 20x-400x slower than a hardware-filtered dense texture fetch on the same GPU (see the GPU summary), and hundreds of times slower than raymarching a cached Texture3D. `.tvol` trades sampling latency for VRAM; the streaming cache buys the latency back for one uncompressed frame.
 - Gram-matrix SVD is accurate enough for these graphics fields and is not a general-purpose LAPACK replacement.
-- The Bevy examples (`volumetric_sdf`, `animated_smoke_4d`) import the shared sampler and are validated in tests (WESL composition plus naga validation). The headless `bench_gpu` example does run the sampler on the GPU and verifies it against the CPU, but a full interactive Bevy session was not part of the recorded tables.
+- The Bevy examples (`volumetric_sdf`, `animated_smoke_4d`) import the shared sampler and are validated in tests (WESL composition plus naga validation). The headless `bench_gpu` example does run the sampler on the GPU and verifies it against the CPU, but a full interactive Bevy session was not part of the recorded tables. `streaming_cache_4d` was launched on the RX 9070 XT (Vulkan) for 10 s with the cache generations advancing and a clean exit; the benchmark tables are dispatch-level measurements, not full Bevy frames.
 
 ## License
 

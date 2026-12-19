@@ -5,6 +5,7 @@ use bevy::render::storage::ShaderBuffer;
 use bevy::shader::Shader;
 
 use crate::asset::TvolAsset;
+use crate::cache::TvolCachePlugin;
 use crate::gpu::GpuTvol;
 use crate::loader::TvolLoader;
 use crate::material::TvolMaterial;
@@ -37,6 +38,7 @@ impl Plugin for TvolPlugin {
             .init_asset::<ShaderBuffer>()
             .init_asset_loader::<TvolLoader>()
             .add_plugins(RenderAssetPlugin::<GpuTvol>::default())
+            .add_plugins(TvolCachePlugin)
             .add_plugins(bevy::pbr::MaterialPlugin::<TvolMaterial>::default());
     }
 }

@@ -16,6 +16,9 @@
 
 use std::time::Instant;
 
+use bevy_tvol::decompress::{
+    passes_for, GpuDecompressHeader, TvolDecompressPass, TVOL_DECOMPRESS_WGSL,
+};
 use bevy_tvol::{pack_gpu_words, GpuTvolHeader, TvolAsset};
 use futures_lite::future::block_on;
 use half::f16;
@@ -23,7 +26,8 @@ use tvol_core::dense::{axis_lerp, lerp, DenseVolume, DenseVolume4};
 use tvol_core::fields::{animated_smoke, cloud_density, sdf_smooth_scene};
 use tvol_core::{
     compress_tt, compress_tt4, compress_tucker, compress_tucker4, deserialize_tvol, serialize_tvol,
-    CompressTarget, CompressTarget4, CompressedVolume, StorageDtype, TvolAssetData,
+    CompressTarget, CompressTarget4, CompressedVolume, DecompressLayout, StorageDtype,
+    TvolAssetData, VoxelSource,
 };
 
 const WORKGROUP: u32 = 64;
@@ -153,6 +157,66 @@ fn raymarch_dense(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     out_values[gid.y * params.width + gid.x] = acc * dt;
 }
+
+// ---------------------------------------------------------------------------
+// Two-frame dense baseline (all frames resident, two bound and blended).
+// ---------------------------------------------------------------------------
+
+@group(0) @binding(7) var dense_tex_b: texture_3d<f32>;
+
+fn dense_sample2(p: vec4<f32>) -> f32 {
+    let n = vec3<f32>(f32(params.dims.x), f32(params.dims.y), f32(params.dims.z));
+    let uvw = clamp((p.xyz + vec3<f32>(0.5)) / n, vec3<f32>(0.0), vec3<f32>(1.0));
+    let a = textureSampleLevel(dense_tex, dense_sampler, uvw, 0.0).x;
+    let b = textureSampleLevel(dense_tex_b, dense_sampler, uvw, 0.0).x;
+    let t = clamp(p.w, 0.0, f32(max(params.dims.w, 1u) - 1u));
+    return mix(a, b, t - floor(t));
+}
+
+@compute @workgroup_size(8, 8)
+fn raymarch_dense2(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= params.width || gid.y >= params.height) { return; }
+    let ray = camera_ray(gid.x, gid.y);
+    let dt = 3.0 / f32(params.steps);
+    var t = 0.0;
+    var acc = 0.0;
+    let gt = params.time01 * f32(max(params.dims.w, 1u) - 1u);
+    let maxg = vec3<f32>(f32(params.dims.x), f32(params.dims.y), f32(params.dims.z)) - vec3<f32>(1.0);
+    for (var s = 0u; s < params.steps; s = s + 1u) {
+        let pos = ray.origin + ray.dir * t;
+        let g = clamp((pos + vec3<f32>(1.0)) * 0.5, vec3<f32>(0.0), vec3<f32>(1.0)) * maxg;
+        acc = acc + max(dense_sample2(vec4<f32>(g, gt)), 0.0);
+        t = t + dt;
+    }
+    out_values[gid.y * params.width + gid.x] = acc * dt;
+}
+
+// ---------------------------------------------------------------------------
+// Streaming Texture3D cache: raymarch one decompressed frame.
+// ---------------------------------------------------------------------------
+
+fn cache_sample(p: vec3<f32>) -> f32 {
+    let n = vec3<f32>(f32(params.dims.x), f32(params.dims.y), f32(params.dims.z));
+    let uvw = clamp((p + vec3<f32>(0.5)) / n, vec3<f32>(0.0), vec3<f32>(1.0));
+    return textureSampleLevel(dense_tex, dense_sampler, uvw, 0.0).x;
+}
+
+@compute @workgroup_size(8, 8)
+fn raymarch_cache(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= params.width || gid.y >= params.height) { return; }
+    let ray = camera_ray(gid.x, gid.y);
+    let dt = 3.0 / f32(params.steps);
+    var t = 0.0;
+    var acc = 0.0;
+    let maxg = vec3<f32>(f32(params.dims.x), f32(params.dims.y), f32(params.dims.z)) - vec3<f32>(1.0);
+    for (var s = 0u; s < params.steps; s = s + 1u) {
+        let pos = ray.origin + ray.dir * t;
+        let g = clamp((pos + vec3<f32>(1.0)) * 0.5, vec3<f32>(0.0), vec3<f32>(1.0)) * maxg;
+        acc = acc + max(cache_sample(g), 0.0);
+        t = t + dt;
+    }
+    out_values[gid.y * params.width + gid.x] = acc * dt;
+}
 "#;
 
 // ---------------------------------------------------------------------------
@@ -165,6 +229,7 @@ struct Options {
     width: u32,
     height: u32,
     steps: u32,
+    only_cache: bool,
 }
 
 impl Options {
@@ -175,6 +240,7 @@ impl Options {
             width: 1920,
             height: 1080,
             steps: 16,
+            only_cache: false,
         };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -203,6 +269,7 @@ impl Options {
                     opts.height = opts.height.min(180);
                     opts.steps = opts.steps.min(4);
                 }
+                "--only-cache" => opts.only_cache = true,
                 other => panic!("unknown argument {other}"),
             }
         }
@@ -338,8 +405,11 @@ struct Pipelines {
     dense_points: wgpu::ComputePipeline,
     raymarch_tvol: wgpu::ComputePipeline,
     raymarch_dense: wgpu::ComputePipeline,
+    raymarch_dense2: wgpu::ComputePipeline,
+    raymarch_cache: wgpu::ComputePipeline,
     tvol_layout: wgpu::BindGroupLayout,
     dense_layout: wgpu::BindGroupLayout,
+    dense2_layout: wgpu::BindGroupLayout,
 }
 
 fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
@@ -429,6 +499,19 @@ impl Pipelines {
                     sampler_entry(6),
                 ],
             });
+        let dense2_layout = gpu
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("tvol_bench_dense2"),
+                entries: &[
+                    uniform_entry(0),
+                    storage_entry(3, false),
+                    storage_entry(4, true),
+                    texture_entry(5),
+                    sampler_entry(6),
+                    texture_entry(7),
+                ],
+            });
         let pipeline = |layout: &wgpu::BindGroupLayout, entry: &str| {
             let pipeline_layout =
                 gpu.device
@@ -452,10 +535,293 @@ impl Pipelines {
             dense_points: pipeline(&dense_layout, "dense_points"),
             raymarch_tvol: pipeline(&tvol_layout, "raymarch_tvol"),
             raymarch_dense: pipeline(&dense_layout, "raymarch_dense"),
+            raymarch_dense2: pipeline(&dense2_layout, "raymarch_dense2"),
+            raymarch_cache: pipeline(&dense_layout, "raymarch_cache"),
             tvol_layout,
             dense_layout,
+            dense2_layout,
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Separable decompression pipelines (tvol_decompress.wgsl)
+// ---------------------------------------------------------------------------
+
+fn storage_texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format: wgpu::TextureFormat::R32Float,
+            view_dimension: wgpu::TextureViewDimension::D3,
+        },
+        count: None,
+    }
+}
+
+struct DecompressPipelines {
+    prepare: wgpu::ComputePipeline,
+    stage_z: wgpu::ComputePipeline,
+    stage_y: wgpu::ComputePipeline,
+    write_out: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+}
+
+impl DecompressPipelines {
+    fn new(gpu: &Gpu) -> Self {
+        let module = gpu
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("tvol_decompress"),
+                source: wgpu::ShaderSource::Wgsl(TVOL_DECOMPRESS_WGSL.into()),
+            });
+        let layout = gpu
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("tvol_decompress"),
+                entries: &[
+                    uniform_entry(0),
+                    storage_entry(1, false),
+                    storage_entry(2, true),
+                    storage_entry(3, true),
+                    storage_entry(4, true),
+                    storage_texture_entry(5),
+                ],
+            });
+        let pipeline = |entry: &str| {
+            let pipeline_layout =
+                gpu.device
+                    .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some(entry),
+                        bind_group_layouts: &[Some(&layout)],
+                        immediate_size: 0,
+                    });
+            gpu.device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(entry),
+                    layout: Some(&pipeline_layout),
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+        };
+        Self {
+            prepare: pipeline("prepare"),
+            stage_z: pipeline("stage_z"),
+            stage_y: pipeline("stage_y"),
+            write_out: pipeline("write_out"),
+            layout,
+        }
+    }
+
+    fn pipeline(&self, pass: TvolDecompressPass) -> &wgpu::ComputePipeline {
+        match pass {
+            TvolDecompressPass::Prepare => &self.prepare,
+            TvolDecompressPass::StageZ => &self.stage_z,
+            TvolDecompressPass::StageY => &self.stage_y,
+            TvolDecompressPass::WriteOut => &self.write_out,
+        }
+    }
+}
+
+/// GPU resources for decompressing one `.tvol` asset into one R32Float
+/// Texture3D: the packed payload, three intermediate buffers, the uniform
+/// header and the bind group shared by every pass.
+struct CacheTarget {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    _data: wgpu::Buffer,
+    _stage0: wgpu::Buffer,
+    _stage1: wgpu::Buffer,
+    _stage2: wgpu::Buffer,
+    _header: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cache_target(
+    gpu: &Gpu,
+    dpipes: &DecompressPipelines,
+    words: &[u32],
+    header: &GpuDecompressHeader,
+    layout: DecompressLayout,
+) -> CacheTarget {
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("tvol_cache_texture"),
+        size: wgpu::Extent3d {
+            width: header.nx,
+            height: header.ny,
+            depth_or_array_layers: header.nz,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::R32Float,
+        usage: wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let data = gpu.buffer_init(
+        "tvol_decompress_data",
+        bytemuck::cast_slice(words),
+        wgpu::BufferUsages::STORAGE,
+    );
+    let storage = |label: &str, count: usize| {
+        gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: (count.max(4) * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        })
+    };
+    let stage0 = storage("tvol_stage0", layout.prepare);
+    let stage1 = storage("tvol_stage1", layout.stage1);
+    let stage2 = storage("tvol_stage2", layout.stage2);
+    let header_buf = gpu.uniform("tvol_decompress_header", bytemuck::bytes_of(header));
+    let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("tvol_decompress"),
+        layout: &dpipes.layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: header_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: data.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: stage0.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: stage1.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: stage2.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(&view),
+            },
+        ],
+    });
+    CacheTarget {
+        texture,
+        view,
+        _data: data,
+        _stage0: stage0,
+        _stage1: stage1,
+        _stage2: stage2,
+        _header: header_buf,
+        bind_group,
+    }
+}
+
+/// Time one full decompression pass sequence (one frame) with GPU timestamps.
+fn dispatch_decompress_timed(
+    gpu: &Gpu,
+    dpipes: &DecompressPipelines,
+    target: &CacheTarget,
+    header: &GpuDecompressHeader,
+    passes: &[TvolDecompressPass],
+) -> Timed {
+    let query_set = gpu.timestamps.then(|| {
+        gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("decompress_timestamps"),
+            ty: wgpu::QueryType::Timestamp,
+            count: 2,
+        })
+    });
+    let resolve = gpu.timestamps.then(|| {
+        gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("decompress_timestamp_resolve"),
+            size: 16,
+            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        })
+    });
+    let readback = gpu.timestamps.then(|| {
+        gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("decompress_timestamp_readback"),
+            size: 16,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    });
+
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("decompress_encoder"),
+        });
+    {
+        let last = passes.len() - 1;
+        for (i, pass) in passes.iter().enumerate() {
+            let timestamp_writes = query_set.as_ref().and_then(|query_set| {
+                let begin = (i == 0).then_some(0);
+                let end = (i == last).then_some(1);
+                if begin.is_none() && end.is_none() {
+                    return None;
+                }
+                Some(wgpu::ComputePassTimestampWrites {
+                    query_set,
+                    beginning_of_pass_write_index: begin,
+                    end_of_pass_write_index: end,
+                })
+            });
+            let mut compute_pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(pass.entry_point()),
+                timestamp_writes,
+            });
+            compute_pass.set_pipeline(dpipes.pipeline(*pass));
+            compute_pass.set_bind_group(0, &target.bind_group, &[]);
+            compute_pass.dispatch_workgroups(pass.workgroups(header), 1, 1);
+        }
+    }
+    if let (Some(query_set), Some(resolve), Some(readback)) = (&query_set, &resolve, &readback) {
+        encoder.resolve_query_set(query_set, 0..2, resolve, 0);
+        encoder.copy_buffer_to_buffer(resolve, 0, readback, 0, 16);
+    }
+    let start = Instant::now();
+    gpu.queue.submit(Some(encoder.finish()));
+    gpu.poll();
+    let wall_ms = start.elapsed().as_secs_f64() * 1e3;
+    let gpu_ms = readback.map(|readback| {
+        let slice = readback.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        gpu.poll();
+        let ticks = {
+            let view = slice.get_mapped_range().expect("map timestamp buffer");
+            let stamps: &[u64] = bytemuck::cast_slice(&view);
+            stamps[1].wrapping_sub(stamps[0]) as f64
+        };
+        readback.unmap();
+        ticks * gpu.timestamp_period as f64 / 1e6
+    });
+    Timed { gpu_ms, wall_ms }
+}
+
+fn dispatch_decompress_median(
+    gpu: &Gpu,
+    dpipes: &DecompressPipelines,
+    target: &CacheTarget,
+    header: &GpuDecompressHeader,
+    passes: &[TvolDecompressPass],
+    reps: u32,
+) -> Timed {
+    let mut runs: Vec<Timed> = (0..reps)
+        .map(|_| dispatch_decompress_timed(gpu, dpipes, target, header, passes))
+        .collect();
+    runs.sort_by(|a, b| a.ms().total_cmp(&b.ms()));
+    runs.swap_remove(runs.len() / 2)
 }
 
 // ---------------------------------------------------------------------------
@@ -673,6 +1039,49 @@ fn dense_bind_group(
             wgpu::BindGroupEntry {
                 binding: 6,
                 resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dense2_bind_group(
+    gpu: &Gpu,
+    layout: &wgpu::BindGroupLayout,
+    params: &wgpu::Buffer,
+    positions: &wgpu::Buffer,
+    out: &wgpu::Buffer,
+    view_a: &wgpu::TextureView,
+    view_b: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("dense2_bind_group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: params.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: positions.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: out.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(view_a),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::TextureView(view_b),
             },
         ],
     })
@@ -1412,6 +1821,450 @@ fn run_raymarch(
 }
 
 // ---------------------------------------------------------------------------
+// Separable GPU decompression verification
+// ---------------------------------------------------------------------------
+
+/// One hardware-filtered 3D texture per time slice (all frames resident).
+fn dense_frame_textures(
+    gpu: &Gpu,
+    field: &DenseField,
+    format: wgpu::TextureFormat,
+) -> Vec<(wgpu::Texture, wgpu::TextureView)> {
+    let [nx, ny, nz, nt] = field.dims;
+    let plane = (nx * ny * nz) as usize;
+    (0..nt)
+        .map(|t| {
+            let slice = DenseField {
+                dims: [nx, ny, nz, 1],
+                values: field.values[t as usize * plane..(t as usize + 1) * plane].to_vec(),
+            };
+            dense_texture(gpu, &slice, format)
+        })
+        .collect()
+}
+
+fn read_texture_r32(gpu: &Gpu, texture: &wgpu::Texture, dims: [u32; 3]) -> Vec<f32> {
+    let [nx, ny, nz] = dims;
+    let row_bytes = (nx * 4) as usize;
+    let padded = row_bytes.div_ceil(256) * 256;
+    let size = (padded * ny as usize * nz as usize) as u64;
+    let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("texture_readback"),
+        size,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("texture_readback"),
+        });
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded as u32),
+                rows_per_image: Some(ny),
+            },
+        },
+        wgpu::Extent3d {
+            width: nx,
+            height: ny,
+            depth_or_array_layers: nz,
+        },
+    );
+    gpu.queue.submit(Some(encoder.finish()));
+    let slice = buffer.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    gpu.poll();
+    let data = slice.get_mapped_range().expect("map texture readback");
+    let mut out = Vec::with_capacity((nx * ny * nz) as usize);
+    for z in 0..nz as usize {
+        for y in 0..ny as usize {
+            let row = z * padded * ny as usize + y * padded;
+            for x in 0..nx as usize {
+                let o = row + x * 4;
+                out.push(f32::from_le_bytes(data[o..o + 4].try_into().unwrap()));
+            }
+        }
+    }
+    drop(data);
+    buffer.unmap();
+    out
+}
+
+/// CPU reference for one frame of the cached texture: trilinear in the
+/// temporal factor, exact per voxel (the naive `O(N^3 r^3)` path).
+fn cpu_frame(source: &dyn VoxelSource, header: &GpuDecompressHeader) -> Vec<f32> {
+    let mut out = Vec::with_capacity((header.nx * header.ny * header.nz) as usize);
+    let mut tmp = vec![0.0f32; 1];
+    for z in 0..header.nz as usize {
+        for y in 0..header.ny as usize {
+            for x in 0..header.nx as usize {
+                source.voxel_lerp_t(
+                    x,
+                    y,
+                    z,
+                    header.t0 as usize,
+                    header.t1 as usize,
+                    header.ft,
+                    &mut tmp,
+                );
+                out.push(tmp[0]);
+            }
+        }
+    }
+    out
+}
+
+/// Verify every decompression variant (Tucker 3D/4D, TT 3D/4D, f32 and f16
+/// payloads) against the CPU `tvol-core` voxel reconstruction.
+fn run_decompress_verify(gpu: &Gpu, dpipes: &DecompressPipelines) {
+    println!();
+    println!(
+        "Separable GPU decompression: R32Float Texture3D readback vs CPU tvol-core voxel reconstruction"
+    );
+    println!(
+        "{:<10} {:>5} {:>12} {:>12} {:>12} {:>8}",
+        "variant", "dtype", "voxels", "RMSE", "max abs", "status"
+    );
+
+    let sdf = sdf_smooth_scene([24, 20, 18]);
+    let smoke = animated_smoke([20, 18, 16], 6);
+    let cases: [(&str, CompressedVolume); 4] = [
+        (
+            "Tucker 3D",
+            CompressedVolume::Tucker(
+                compress_tucker(&sdf, CompressTarget::Ranks([6, 5, 4])).expect("verify tucker 3d"),
+            ),
+        ),
+        (
+            "TT 3D",
+            CompressedVolume::TensorTrain(
+                compress_tt(&sdf, CompressTarget::Ranks([8, 6, 0])).expect("verify tt 3d"),
+            ),
+        ),
+        (
+            "Tucker 4D",
+            CompressedVolume::Tucker4(
+                compress_tucker4(&smoke, CompressTarget4::Ranks([5, 4, 4, 3]))
+                    .expect("verify tucker 4d"),
+            ),
+        ),
+        (
+            "TT 4D",
+            CompressedVolume::TensorTrain4(
+                compress_tt4(&smoke, CompressTarget4::Ranks([6, 5, 4, 0])).expect("verify tt 4d"),
+            ),
+        ),
+    ];
+
+    for (name, volume) in cases {
+        for dtype in [StorageDtype::F32, StorageDtype::F16] {
+            let data = TvolAssetData::new(volume.clone(), dtype).with_domain([-1.0; 3], [1.0; 3]);
+            let bytes = serialize_tvol(&data);
+            let loaded = deserialize_tvol(&bytes).expect("verify reload");
+            let asset = TvolAsset::new(loaded.clone());
+            let gpu_header = GpuTvolHeader::from_asset(&asset);
+            let header = GpuDecompressHeader::new(&gpu_header, 0.42, 0);
+            let words = pack_gpu_words(&asset);
+            let layout = loaded.volume.decompress_layout();
+            let target = cache_target(gpu, dpipes, &words, &header, layout);
+            let passes = passes_for(&loaded.volume);
+            let _ = dispatch_decompress_timed(gpu, dpipes, &target, &header, passes);
+
+            let gpu_values =
+                read_texture_r32(gpu, &target.texture, [header.nx, header.ny, header.nz]);
+            let cpu_values = cpu_frame(loaded.volume.as_voxel_source(), &header);
+            let (rmse, max_abs) = error_metrics(&gpu_values, &cpu_values);
+            let status = if rmse < 1e-5 { "OK" } else { "FAIL" };
+            println!(
+                "{:<10} {:>5} {:>12} {:>12.3e} {:>12.3e} {:>8}",
+                name,
+                dtype_label(dtype),
+                with_commas(gpu_values.len()),
+                rmse,
+                max_abs,
+                status
+            );
+            if rmse >= 1e-5 {
+                let (worst, diff) = gpu_values
+                    .iter()
+                    .zip(&cpu_values)
+                    .enumerate()
+                    .map(|(i, (g, c))| (i, (*g as f64 - *c as f64).abs()))
+                    .fold((0usize, 0.0f64), |acc, v| if v.1 > acc.1 { v } else { acc });
+                let nx = header.nx as usize;
+                let ny = header.ny as usize;
+                println!(
+                    "  worst voxel ({}, {}, {}): gpu {} cpu {} abs {:.3e}",
+                    worst % nx,
+                    (worst / nx) % ny,
+                    worst / (nx * ny),
+                    gpu_values[worst],
+                    cpu_values[worst],
+                    diff
+                );
+            }
+            assert!(
+                rmse < 1e-5,
+                "{name} {} decompression RMSE {rmse} >= 1e-5",
+                dtype_label(dtype)
+            );
+        }
+    }
+    println!("note: RMSE compares Texture3D voxels against the naive per-voxel CPU reconstruction of the same serialized payload.");
+}
+
+// ---------------------------------------------------------------------------
+// Three-way 4D benchmark: dense vs on-the-fly vs streaming cache
+// ---------------------------------------------------------------------------
+
+struct ThreeWayRow {
+    mode: &'static str,
+    decompress_ms: Option<f64>,
+    raymarch_ms: f64,
+    vram_bytes: usize,
+    tvol_bytes: Option<usize>,
+    voxel_rmse: Option<f64>,
+}
+
+fn run_three_way_case(
+    gpu: &Gpu,
+    pipes: &Pipelines,
+    dpipes: &DecompressPipelines,
+    opts: &Options,
+    n: u32,
+    frames: u32,
+    ranks: [usize; 4],
+) {
+    let dims = [n, n, n, frames];
+    let time01 = 0.3f32;
+    println!();
+    println!(
+        "3-way 4D raymarch: {}^3 x {} frames, Tucker4 ranks {:?}, .tvol f16, {}x{} {}-step raymarch, time01={:.2}",
+        n,
+        frames,
+        ranks,
+        opts.width,
+        opts.height,
+        opts.steps,
+        time01
+    );
+
+    let smoke = animated_smoke([n as usize, n as usize, n as usize], frames as usize);
+    let tucker = compress_tucker4(&smoke, CompressTarget4::Ranks(ranks)).expect("3-way compress");
+    let volume = CompressedVolume::Tucker4(tucker);
+    let data =
+        TvolAssetData::new(volume.clone(), StorageDtype::F16).with_domain([-1.0; 3], [1.0; 3]);
+    let bytes = serialize_tvol(&data);
+    let loaded = deserialize_tvol(&bytes).expect("3-way reload");
+    let asset = TvolAsset::new(loaded.clone());
+    let gpu_header = GpuTvolHeader::from_asset(&asset);
+    let words = pack_gpu_words(&asset);
+    let layout = loaded.volume.decompress_layout();
+    let header = GpuDecompressHeader::new(&gpu_header, time01, 0);
+
+    let pixels = opts.width * opts.height;
+    let params = BenchParams {
+        sample_count: pixels,
+        channel: 0,
+        is_4d: 1,
+        steps: opts.steps,
+        time01,
+        width: opts.width,
+        height: opts.height,
+        _pad0: 0,
+        dims,
+    };
+    let params_buf = gpu.uniform("params", bytemuck::bytes_of(&params));
+    let out_buf = gpu.storage("raymarch_out", (pixels * 4) as u64);
+    let dummy_positions = gpu.storage("dummy_positions", 16);
+    let workgroups = (opts.width.div_ceil(8), opts.height.div_ceil(8));
+    let sampler = gpu.sampler();
+
+    // 1. Full dense 4D: every frame resident, two bound and blended.
+    let dense = DenseField::from_volume4(&smoke);
+    let frame_textures = dense_frame_textures(gpu, &dense, wgpu::TextureFormat::R16Float);
+    let t = time01 * (frames - 1) as f32;
+    let t0 = t.floor() as usize;
+    let t1 = (t0 + 1).min(frames as usize - 1);
+    let dense_bg = dense2_bind_group(
+        gpu,
+        &pipes.dense2_layout,
+        &params_buf,
+        &dummy_positions,
+        &out_buf,
+        &frame_textures[t0].1,
+        &frame_textures[t1].1,
+        &sampler,
+    );
+    let _ = dispatch_timed(gpu, &pipes.raymarch_dense2, &dense_bg, workgroups, 1);
+    let dense_ms = dispatch_median(
+        gpu,
+        &pipes.raymarch_dense2,
+        &dense_bg,
+        workgroups,
+        RAYMARCH_DENSE_ITERS,
+        3,
+    )
+    .ms();
+    let dense_vram = (n as usize * n as usize * n as usize * frames as usize) * 2;
+    // R16 storage quantization of the current frame (CPU-side, exact f16 round).
+    let mut quant_sq = 0.0f64;
+    let plane = (n * n * n) as usize;
+    for v in &dense.values[t0 * plane..(t0 + 1) * plane] {
+        let q = f16::from_f32(*v).to_f32();
+        quant_sq += (*v as f64 - q as f64) * (*v as f64 - q as f64);
+    }
+    let dense_voxel_rmse = (quant_sq / plane as f64).sqrt();
+
+    // 2. v0.4 on-the-fly factor-space sampling.
+    let header_buf = gpu.uniform("tvol_header", bytemuck::bytes_of(&gpu_header));
+    let data_buf = gpu.buffer_init(
+        "tvol_data",
+        bytemuck::cast_slice(&words),
+        wgpu::BufferUsages::STORAGE,
+    );
+    let otf_bg = tvol_bind_group(
+        gpu,
+        &pipes.tvol_layout,
+        &params_buf,
+        &header_buf,
+        &data_buf,
+        &dummy_positions,
+        &out_buf,
+    );
+    let _ = dispatch_timed(gpu, &pipes.raymarch_tvol, &otf_bg, workgroups, 1);
+    let otf_ms = dispatch_median(
+        gpu,
+        &pipes.raymarch_tvol,
+        &otf_bg,
+        workgroups,
+        RAYMARCH_TVOL_ITERS,
+        3,
+    )
+    .ms();
+    let tvol_vram = std::mem::size_of::<GpuTvolHeader>() + words.len() * 4;
+
+    // 3. v0.5 streaming cache: decompress one frame, then raymarch the Texture3D.
+    let target = cache_target(gpu, dpipes, &words, &header, layout);
+    let passes = passes_for(&loaded.volume);
+    let _ = dispatch_decompress_timed(gpu, dpipes, &target, &header, passes);
+    let decompress_ms = dispatch_decompress_median(gpu, dpipes, &target, &header, passes, 5).ms();
+    let cache_bg = dense_bind_group(
+        gpu,
+        &pipes.dense_layout,
+        &params_buf,
+        &dummy_positions,
+        &out_buf,
+        &target.view,
+        &sampler,
+    );
+    let _ = dispatch_timed(gpu, &pipes.raymarch_cache, &cache_bg, workgroups, 1);
+    let cache_ray_ms = dispatch_median(
+        gpu,
+        &pipes.raymarch_cache,
+        &cache_bg,
+        workgroups,
+        RAYMARCH_DENSE_ITERS,
+        3,
+    )
+    .ms();
+    let gpu_frame = read_texture_r32(gpu, &target.texture, [n, n, n]);
+    // Separable CPU reference: O(N^3 * r), itself verified against the naive
+    // per-voxel reconstruction in tvol-core's tests.
+    let mut cpu = vec![0.0f32; plane];
+    loaded.volume.decompress_frame(t, &mut cpu);
+    let (cache_rmse, _) = error_metrics(&gpu_frame, &cpu);
+    let cache_vram = tvol_vram
+        + (n as usize * n as usize * n as usize) * 4
+        + (layout.prepare + layout.stage1 + layout.stage2) * 4
+        + std::mem::size_of::<GpuDecompressHeader>();
+
+    let rows = [
+        ThreeWayRow {
+            mode: "Full dense 4D",
+            decompress_ms: None,
+            raymarch_ms: dense_ms,
+            vram_bytes: dense_vram,
+            tvol_bytes: None,
+            voxel_rmse: Some(dense_voxel_rmse),
+        },
+        ThreeWayRow {
+            mode: "On-the-fly v0.4",
+            decompress_ms: None,
+            raymarch_ms: otf_ms,
+            vram_bytes: tvol_vram,
+            tvol_bytes: Some(bytes.len()),
+            voxel_rmse: None,
+        },
+        ThreeWayRow {
+            mode: "Streaming cache",
+            decompress_ms: Some(decompress_ms),
+            raymarch_ms: cache_ray_ms,
+            vram_bytes: cache_vram,
+            tvol_bytes: Some(bytes.len()),
+            voxel_rmse: Some(cache_rmse),
+        },
+    ];
+
+    println!(
+        "{:<17} {:>13} {:>12} {:>10} {:>8} {:>13} {:>8} {:>12} {:>9} {:>11}",
+        "mode",
+        "decompress ms",
+        "raymarch ms",
+        "total ms",
+        "FPS",
+        "VRAM B",
+        "VRAM red",
+        ".tvol B",
+        ".tvol red",
+        "voxel RMSE"
+    );
+    for row in &rows {
+        let total = row.decompress_ms.unwrap_or(0.0) + row.raymarch_ms;
+        println!(
+            "{:<17} {:>13} {:>12.3} {:>10.3} {:>8.1} {:>13} {:>8} {:>12} {:>9} {:>11}",
+            row.mode,
+            row.decompress_ms
+                .map(|v| format!("{v:.3}"))
+                .unwrap_or_else(|| "-".to_string()),
+            row.raymarch_ms,
+            total,
+            1000.0 / total,
+            with_commas(row.vram_bytes),
+            format!("{:.1}x", dense_vram as f64 / row.vram_bytes as f64),
+            row.tvol_bytes
+                .map(with_commas)
+                .unwrap_or_else(|| "-".to_string()),
+            row.tvol_bytes
+                .map(|b| format!("{:.1}x", dense_vram as f64 / b as f64))
+                .unwrap_or_else(|| "-".to_string()),
+            row.voxel_rmse
+                .map(|v| format!("{v:.3e}"))
+                .unwrap_or_else(|| "-".to_string()),
+        );
+    }
+    println!(
+        "note: dense baseline raymarches R16Float frame textures (all {} frames resident, two blended); the cache raymarches one R32Float Texture3D. VRAM red = dense f16 bytes / row VRAM; .tvol red = dense f16 bytes / serialized .tvol bytes. voxel RMSE: dense = f16 storage round, cache = GPU texture vs CPU tvol-core frame.",
+        frames
+    );
+}
+
+fn run_three_way(gpu: &Gpu, pipes: &Pipelines, dpipes: &DecompressPipelines, opts: &Options) {
+    run_three_way_case(gpu, pipes, dpipes, opts, 64, 32, [8, 8, 8, 6]);
+    run_three_way_case(gpu, pipes, dpipes, opts, 128, 32, [10, 10, 10, 6]);
+}
+
+// ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
 
@@ -1443,29 +2296,37 @@ fn main() {
     );
 
     let pipes = Pipelines::new(&gpu);
-    let scene = build_scene();
-    let mut mem_rows = Vec::new();
-    let mut num_rows = Vec::new();
-    for case in &scene.point_cases {
-        for dtype in [StorageDtype::F32, StorageDtype::F16] {
-            let (mem, num) = run_point_case(&gpu, &pipes, case, dtype, &opts);
-            mem_rows.push(mem);
-            num_rows.push(num);
+    if !opts.only_cache {
+        let scene = build_scene();
+        let mut mem_rows = Vec::new();
+        let mut num_rows = Vec::new();
+        for case in &scene.point_cases {
+            for dtype in [StorageDtype::F32, StorageDtype::F16] {
+                let (mem, num) = run_point_case(&gpu, &pipes, case, dtype, &opts);
+                mem_rows.push(mem);
+                num_rows.push(num);
+            }
         }
-    }
-    print_mem_table(&mem_rows);
-    print_num_table(&num_rows);
+        print_mem_table(&mem_rows);
+        print_num_table(&num_rows);
 
-    let ray_rows: Vec<RayRow> = scene
-        .ray_cases
-        .iter()
-        .flat_map(|case| {
-            [StorageDtype::F32, StorageDtype::F16]
-                .into_iter()
-                .map(|dtype| run_raymarch(&gpu, &pipes, case, dtype, &opts))
-        })
-        .collect();
-    print_ray_table(&ray_rows, opts.width, opts.height);
+        let ray_rows: Vec<RayRow> = scene
+            .ray_cases
+            .iter()
+            .flat_map(|case| {
+                [StorageDtype::F32, StorageDtype::F16]
+                    .into_iter()
+                    .map(|dtype| run_raymarch(&gpu, &pipes, case, dtype, &opts))
+            })
+            .collect();
+        print_ray_table(&ray_rows, opts.width, opts.height);
+    }
+
+    let dpipes = DecompressPipelines::new(&gpu);
+    run_decompress_verify(&gpu, &dpipes);
+    if !opts.only_cache {
+        run_three_way(&gpu, &pipes, &dpipes, &opts);
+    }
 }
 
 // BenchParams mirrors the WGSL struct.

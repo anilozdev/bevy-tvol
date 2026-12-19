@@ -6,12 +6,15 @@
 //! texture.
 
 pub mod asset;
+pub mod cache;
+pub mod decompress;
 pub mod gpu;
 pub mod loader;
 pub mod material;
 pub mod plugin;
 
 pub use asset::TvolAsset;
+pub use cache::{TvolCachePlugin, TvolStreamingCache};
 pub use gpu::{pack_gpu_words, GpuTvol, GpuTvolHeader};
 pub use loader::{TvolLoader, TvolLoaderError};
 pub use material::{shader_buffers_from_asset, TvolDrawParams, TvolMaterial};

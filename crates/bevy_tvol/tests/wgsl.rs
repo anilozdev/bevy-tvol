@@ -55,6 +55,12 @@ fn compile_example(source: &str, module: &str, label: &str) -> String {
 }
 
 #[test]
+fn tvol_decompress_wgsl_validates() {
+    let source = include_str!("../shaders/tvol_decompress.wgsl");
+    validate_wgsl(source, "tvol_decompress.wgsl");
+}
+
+#[test]
 fn tvol_sample_wgsl_parses_with_required_bindings() {
     let lib = include_str!("../shaders/tvol_sample.wgsl");
     let wrapped = format!(
@@ -104,4 +110,10 @@ fn animated_smoke_4d_example_shader_validates() {
     let source = include_str!("../assets/shaders/animated_smoke_4d.wesl");
     let composed = compile_example(source, "animated_smoke_4d", "animated_smoke_4d.wesl");
     validate_wgsl(&composed, "animated_smoke_4d.wesl");
+}
+
+#[test]
+fn streaming_cache_4d_example_shader_validates() {
+    let source = include_str!("../assets/shaders/streaming_cache_4d.wesl");
+    validate_wgsl(source, "streaming_cache_4d.wesl");
 }

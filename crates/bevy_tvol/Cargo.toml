@@ -32,3 +32,7 @@ path = "examples/bench_gpu.rs"
 [[example]]
 name = "animated_smoke_4d"
 path = "examples/animated_smoke_4d.rs"
+
+[[example]]
+name = "streaming_cache_4d"
+path = "examples/streaming_cache_4d.rs"

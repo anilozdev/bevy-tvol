@@ -5,6 +5,7 @@
 //! directly from the compressed factors. No dense 3D texture is required at
 //! sample time.
 
+pub mod decompress;
 pub mod dense;
 pub mod error;
 pub mod fields;
@@ -15,6 +16,7 @@ pub mod sample;
 pub mod tt;
 pub mod tucker;
 
+pub use decompress::DecompressLayout;
 pub use dense::{world_to_grid, DenseVolume, DenseVolume4};
 pub use error::{Result, TvolError};
 pub use format::{
